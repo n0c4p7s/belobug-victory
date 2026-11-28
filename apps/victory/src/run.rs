@@ -240,7 +240,12 @@ pub fn run(
     }
     victory_loader::report_crashes();
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
-    victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    let crash_log = match std::env::var_os("VICTORY_TELEMETRY_DIR") {
+        Some(dir) => std::path::PathBuf::from(dir).join("crashes.log"),
+        None => temp.with_file_name("crashes.log"),
+    };
+    victory_core::ensure_outside_repo(&crash_log)?;
+    victory_loader::log_crashes_to(crash_log);
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);

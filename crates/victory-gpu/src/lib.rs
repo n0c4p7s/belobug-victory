@@ -31,6 +31,8 @@ pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
+pub mod memory_accounting;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
 mod cores;

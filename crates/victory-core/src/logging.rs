@@ -26,10 +26,16 @@ pub fn init(default_level: &str) {
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(
+        .with({
+            let telemetry = std::env::var_os("VICTORY_TELEMETRY").is_some_and(|v| v == "1");
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
-        )
+                .with_thread_ids(telemetry)
+                .with_thread_names(telemetry)
+                .with_file(telemetry)
+                .with_line_number(telemetry)
+                .with_ansi(!telemetry)
+                .with_writer(std::io::stderr)
+        })
         .try_init();
 }

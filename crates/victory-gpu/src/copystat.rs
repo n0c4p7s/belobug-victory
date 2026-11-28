@@ -805,7 +805,7 @@ fn log_memory_map() {
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
-fn log_memory() {
+fn log_memory(frames: f64, c: &[f64]) {
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
@@ -1018,6 +1018,30 @@ fn log_memory() {
         mb(crate::shadow::window_cover()),
         lists[3],
     );
+    if crate::memory_accounting::enabled() {
+        use crate::memory_accounting::{self, Inputs, Traffic};
+        memory_accounting::report(Inputs {
+            copies,
+            staged,
+            pool,
+            alive: std::array::from_fn(|i| alive[i]),
+            lists: std::array::from_fn(|i| lists[i]),
+            kept,
+            rust_heap_bytes: own[..4].iter().sum(),
+        }, Traffic {
+            frames,
+            copies: c[C::Copies as usize],
+            copy_bytes: c[C::CopyBytes as usize],
+            refresh_bytes: c[C::RefreshBytes as usize],
+            checked_bytes: c[C::Checked as usize],
+            back_compared_bytes: c[C::BackCompared as usize],
+            texture_hashed_bytes: c[C::TexHashed as usize],
+            guard_faults: c[C::GuardFaults as usize],
+            watch_us: c[C::WatchUs as usize],
+            snapshot_us: c[C::SnapshotUs as usize],
+            back_sync_us: c[C::BackSyncUs as usize],
+        });
+    }
     if memory_categories() {
         let fields: &[(&str, u64)] = &[
             ("working set", working),
@@ -1548,7 +1572,7 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
-    log_memory();
+    log_memory(frames, &c);
     #[cfg(feature = "diagnostics")]
     crate::watch::alone_line(frames);
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();

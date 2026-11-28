@@ -103,6 +103,12 @@ fn most() -> u64 {
 /// because of [`most`]; and what was let go because its memory changed.
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// Live logical views, not distinct physical bytes or extra RAM.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn accounting() -> [u64; 4] {
+    std::array::from_fn(|i| STATS[i].load(Ordering::Relaxed))
+}
+
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
     pub(crate) buffer: ID3D12Resource,

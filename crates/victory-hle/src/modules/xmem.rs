@@ -441,7 +441,14 @@ impl Section {
                 return None;
             }
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                let bit = 1 << (p % 64);
+                let previous = self.committed[p / 64].fetch_or(bit, Ordering::AcqRel);
+                #[cfg(feature = "diagnostics")]
+                if previous & bit == 0 {
+                    victory_gpu::memory_accounting::xmem_bitmap_commit(PAGE as u64);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = previous;
             }
             page += run;
         }
@@ -470,7 +477,13 @@ impl Section {
         }
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            let previous = word.fetch_or(bit, Ordering::AcqRel);
+            #[cfg(feature = "diagnostics")]
+            if previous & bit == 0 {
+                victory_gpu::memory_accounting::xmem_bitmap_commit(PAGE as u64);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = previous;
         }
         true
     }
@@ -484,6 +497,15 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        #[cfg(feature = "diagnostics")]
+        {
+            let marked_pages: u64 = self.committed.iter()
+                .map(|word| u64::from(word.load(Ordering::Relaxed).count_ones()))
+                .sum();
+            victory_gpu::memory_accounting::xmem_section_close(
+                self.pages as u64 * PAGE as u64, marked_pages * PAGE as u64,
+            );
+        }
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -690,6 +712,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::memory_accounting::xmem_section_open(size as u64);
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;

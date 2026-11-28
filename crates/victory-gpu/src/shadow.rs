@@ -5423,6 +5423,62 @@ pub(crate) fn window_cover() -> u64 {
     cover(loose.keys().copied())
 }
 
+/// Logical byte accounting for distinct loose shadow objects. A shadow can
+/// appear under multiple keys; count it once, and never count in-place
+/// views as copies. These are spans, not OS residency or physical aliases.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_accounting() -> WindowAccounting {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut out = WindowAccounting::default();
+    let mut seen = std::collections::HashSet::new();
+    let mut copy_spans = Vec::new();
+    for shadow in loose.values() {
+        if !seen.insert(Arc::as_ptr(shadow) as usize) {
+            out.alias_keys += 1;
+            continue;
+        }
+        out.objects += 1;
+        if shadow.in_place() {
+            out.in_place_bytes += shadow.len;
+            continue;
+        }
+        out.copy_bytes += shadow.len;
+        copy_spans.push((shadow.start, shadow.len));
+        if shadow.mapped {
+            out.mapped_local_bytes += shadow.len;
+        } else if shadow.card.is_some() {
+            out.paired_bytes += shadow.len;
+        } else {
+            out.shared_bytes += shadow.len;
+        }
+        if shadow.unsized_asks.load(Ordering::Relaxed) != 0 {
+            out.unsized_copy_bytes += shadow.len;
+        }
+        let from = shadow.asked[0].load(Ordering::Relaxed).max(shadow.start);
+        let to = shadow.asked[1].load(Ordering::Relaxed).min(shadow.start + shadow.len);
+        out.request_envelope_bytes += to.saturating_sub(from);
+    }
+    drop(loose);
+    copy_spans.sort_unstable();
+    out.copy_union_bytes = cover(copy_spans.into_iter());
+    out
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+pub(crate) struct WindowAccounting {
+    pub objects: u64,
+    pub alias_keys: u64,
+    pub copy_bytes: u64,
+    pub copy_union_bytes: u64,
+    pub shared_bytes: u64,
+    pub paired_bytes: u64,
+    pub mapped_local_bytes: u64,
+    pub in_place_bytes: u64,
+    pub unsized_copy_bytes: u64,
+    pub request_envelope_bytes: u64,
+}
+
 /// The bytes `windows` (start, bytes; in order of start) lie over, each
 /// byte once.
 #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]

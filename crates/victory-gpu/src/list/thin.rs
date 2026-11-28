@@ -166,6 +166,18 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Idle backing lists, pooled recording words, and queued recordings.
+/// Counts and retained Vec capacity, not driver command allocator bytes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pool_accounting() -> (u64, u64, u64, u64) {
+    let backs = held(&BACKS).len() as u64;
+    let (words, bytes) = {
+        let words = held(&WORDS);
+        (words.len() as u64, words.iter().map(|v| (v.capacity() * std::mem::size_of::<u64>()) as u64).sum())
+    };
+    (backs, words, bytes, held(&READY).len() as u64)
+}
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
@@ -174,6 +186,24 @@ static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Census only: an idle shell can still own an abandoned, unsubmitted
+/// host recording. Do not reclaim it here; its existing reset path owns it.
+pub(super) fn native_back_counts() -> (usize, usize, usize) {
+    let backs = held(&BACKS);
+    let mut with_host = 0;
+    let mut host_parts = 0;
+    for &back in backs.iter() {
+        // SAFETY: the pool owns these boxed Lists exclusively while locked.
+        // back_list removes an entry before using it; Recording::drop has
+        // finished using the list before publishing it here.
+        let list = unsafe { &*(back as *const List) };
+        let parts = (list.host.is_some() as usize) + list.earlier.len();
+        with_host += (parts != 0) as usize;
+        host_parts += parts;
+    }
+    (backs.len().saturating_sub(with_host), with_host, host_parts)
 }
 
 /// One recording of a title list: what was written of it and not translated
@@ -292,19 +322,65 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
+/// Experimental: backing shells acquire execution objects only when needed.
+fn native_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_LISTS").is_some_and(|v| v == "1"))
+}
+
+static NATIVE_DETACHED: AtomicU64 = AtomicU64::new(0);
+static NATIVE_ACQUIRED: AtomicU64 = AtomicU64::new(0);
+static NATIVE_EMPTY_RESUBMIT: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn note_native_detach() {
+    NATIVE_DETACHED.fetch_add(1, Relaxed);
+}
+
+pub(super) fn note_native_empty_resubmit() {
+    if NATIVE_EMPTY_RESUBMIT.fetch_add(1, Relaxed) == 0 {
+        tracing::warn!("native lists: recording submitted again without a new host list; legacy empty replacement behavior");
+    }
+}
+
+/// Attach a closed host list for the RESET at the start of the next stream.
+/// This is called only by the thread that exclusively owns the backing shell.
+fn prepare_native_back(list: &mut List) {
+    if list.lazy_back && list.host.is_none() {
+        let host = super::fresh_list().unwrap_or_else(|| {
+            crate::host::fail(format_args!("native lists: could not acquire a host command list"))
+        });
+        host.close();
+        list.host = Some(host);
+        NATIVE_ACQUIRED.fetch_add(1, Relaxed);
+    }
+}
+
 /// A list of ours, closed.
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    // Release the BACKS lock before taking IDLE or calling D3D12.
+    let back = held(&BACKS).pop();
+    if let Some(back) = back {
         // SAFETY: a list of ours nobody uses.
-        unsafe { (*(back as *mut List)).kind = kind };
+        let list = unsafe { &mut *(back as *mut List) };
+        list.kind = kind;
+        prepare_native_back(list);
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    let mut list = super::boxed_inner(kind, std::ptr::null(), false, native_lists());
+    if list.lazy_back {
+        prepare_native_back(&mut list);
+        Box::into_raw(list).cast_const().cast()
+    } else {
+        let list: This = Box::into_raw(list).cast_const().cast();
+        super::close(list);
+        list
+    }
 }
 
 fn start() {
+    if native_lists() {
+        super::native_pool::start();
+    }
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
@@ -361,6 +437,14 @@ pub(crate) fn line(frames: f64) {
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
+    );
+    tracing::info!(
+        target: "victory_memory::native_lists",
+        enabled = native_lists(),
+        detached_total = NATIVE_DETACHED.load(Relaxed),
+        acquired_total = NATIVE_ACQUIRED.load(Relaxed),
+        empty_resubmit_total = NATIVE_EMPTY_RESUBMIT.load(Relaxed),
+        "native backing list accounting"
     );
 }
 

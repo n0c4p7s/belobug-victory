@@ -20,6 +20,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 pub(crate) mod thin;
+#[cfg(windows)]
+mod native_pool;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -134,6 +136,9 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// Internal THIN backing shell; never exposed to the title.
+    #[cfg(windows)]
+    lazy_back: bool,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -215,7 +220,7 @@ impl Detached {
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, Option<std::time::Instant>);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -231,6 +236,13 @@ unsafe impl Send for Idle {}
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+
+/// Idle host lists and their retained scratch bytes (not driver allocator bytes).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn idle_accounting() -> (u64, u64) {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    (idle.0.len() as u64, idle.1)
+}
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
@@ -256,15 +268,39 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
+    native_pool::note_take(idle.is_some());
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
+}
+
+/// Move the recording into a submission. A native THIN backing shell
+/// does not need another host list until it starts its next recording.
+/// Detached owns the old list and its allocator until the existing retire path.
+#[cfg(windows)]
+fn take_for_submit(list: &mut List) -> Option<crate::host::HostList> {
+    if list.lazy_back {
+        if let Some(host) = list.host.take() {
+            thin::note_native_detach();
+            return Some(host);
+        }
+        // The legacy detach path leaves an empty closed replacement behind.
+        // Preserve that behavior for a repeated submission of a recording
+        // without Reset; replaying its old commands is not supported here.
+        thin::note_native_empty_resubmit();
+        let fresh = fresh_list()?;
+        fresh.close();
+        return Some(fresh);
+    }
+    let fresh = fresh_list()?;
+    fresh.close();
+    list.host.replace(fresh)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -289,7 +325,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push(Idle(host, bytes, native_pool::idle_since()));
             idle.1 += bytes;
         }
     }
@@ -404,16 +440,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = take_for_submit(list) else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -476,17 +506,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = take_for_submit(&mut *list) else {
                 continue;
             };
             let uploads =
@@ -585,8 +609,12 @@ fn new_list(
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    boxed_inner(kind, pipeline, thin, false)
+}
+
+fn boxed_inner(kind: u32, pipeline: This, thin: bool, lazy_back: bool) -> Box<List> {
     #[cfg(not(windows))]
-    let _ = thin;
+    let _ = (thin, lazy_back);
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -607,7 +635,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin && !lazy_back).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -626,6 +654,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        lazy_back,
     });
     #[cfg(not(windows))]
     let _ = pipeline;
