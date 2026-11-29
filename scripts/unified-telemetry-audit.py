@@ -108,16 +108,19 @@ def dirty_audit(lines):
     malformed = 0
     required = ('elapsed_ms', 'plans_total', 'sparse_plans_total', 'range_pages_total',
                 'examined_pages_total', 'selected_runs_total', 'selected_bytes_total')
+    v2 = ('covered_plans_total', 'eligible_plans_total', 'journal_records_total', 'historical_records_elided_total')
     for line in lines:
         if 'shadow.dirty.summary' not in line:
             continue
         r = fields(line)
-        if r.get('schema') != 1 or not all(type(r.get(k)) is int and r[k] >= 0 for k in required):
+        schema = r.get('schema')
+        keys = required + v2 if schema == 2 else required
+        if schema not in (1, 2) or not all(type(r.get(k)) is int and r[k] >= 0 for k in keys):
             malformed += 1
             continue
         rows.append(r)
     return {'reports': len(rows), 'malformed': malformed, 'last': rows[-1] if rows else None,
-            'limitations': 'Relaxed cumulative counters, not an atomic snapshot. Examined pages count planner decisions only, not journal work, validation, physical traffic or elapsed time.'}
+            'limitations': 'Relaxed cumulative counters, not an atomic snapshot. Examined pages count planner decisions only. Schema 2 counts input journal records once per plan, not traversal passes; historical elisions are records that need no page-stamp decision in sparse plans. No measure of physical traffic or elapsed time.'}
 
 
 def refresh_dedup_audit(lines):

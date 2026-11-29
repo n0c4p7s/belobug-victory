@@ -24,23 +24,28 @@ impl Scan {
         (self.to - 1) / PAGE - self.from / PAGE + 1
     }
 
-    /// The old dense loop and the sparse loop have the same stale predicate.
-    /// An absent journal page has write=0. With ranged>0, it cannot be stale.
-    /// Never apply this reasoning to uncovered ranges (ranged=0), or to a
-    /// journal answer that does not satisfy its ordered, unique page contract.
+    /// The dense and sparse loops have the same stale predicate. For a
+    /// covered interval, max(copied[page], ranged) >= ranged > 0. An absent
+    /// journal page or a historical write <= ranged cannot be stale, even
+    /// when the journal contains a record for every page.
+    /// Validate and count recent records before mutating copied. If at least
+    /// half of the pages need a decision, retain the original dense loop.
     pub(super) fn select(&self, copied: &mut [u64], written: &[(usize, u64)], allow_sparse: bool) -> Plan {
         debug_assert!(self.start <= self.from && self.from < self.to && self.to <= self.end);
         let first = self.from / PAGE;
         let last = (self.to - 1) / PAGE;
-        let sparse = allow_sparse && self.ranged != 0 && written.len() < self.pages() / 2
-            && written.first().is_none_or(|w| w.0 >= first)
-            && written.last().is_none_or(|w| w.0 <= last)
-            && written.windows(2).all(|w| w[0].0 < w[1].0);
-        let examined = if sparse { written.len() } else { self.pages() };
-        let mut plan = Plan { sparse, examined, ..Default::default() };
-        if sparse {
-            for &(page, write) in written {
-                self.page(copied, page, write, &mut plan);
+        let recent = if allow_sparse && self.ranged != 0 {
+            self.recent_count(written, first, last)
+        } else { None };
+        let mut plan = Plan { sparse: recent.is_some(), examined: recent.unwrap_or_else(|| self.pages()), ..Default::default() };
+        if let Some(recent) = recent {
+            // No second pass or copied access when all records are historical.
+            if recent != 0 {
+                for &(page, write) in written {
+                    if write > self.ranged {
+                        self.page(copied, page, write, &mut plan);
+                    }
+                }
             }
         } else {
             // Preserve the original dense traversal, even when the sparse
@@ -55,6 +60,26 @@ impl Scan {
             }
         }
         plan
+    }
+
+    /// Validate the journal contract and count only records newer than the
+    /// existing range floor. Abort early on high density: the dense path
+    /// has not been touched yet. Missing pages require no decisions here.
+    fn recent_count(&self, written: &[(usize, u64)], first: usize, last: usize) -> Option<usize> {
+        let limit = self.pages().div_ceil(2);
+        let mut previous = None;
+        let mut recent = 0;
+        for &(page, write) in written {
+            if page < first || page > last || previous.is_some_and(|p| p >= page) {
+                return None;
+            }
+            previous = Some(page);
+            if write > self.ranged {
+                recent += 1;
+                if recent >= limit { return None; }
+            }
+        }
+        Some(recent)
     }
 
     fn page(&self, copied: &mut [u64], page: usize, write: u64, plan: &mut Plan) {
@@ -82,23 +107,27 @@ impl Scan {
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
-static COUNTERS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static COUNTERS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 #[cfg(feature = "diagnostics")]
-pub(super) fn note((sparse, pages, examined): (bool, usize, usize), runs: usize, bytes: usize) {
+pub(super) fn note((sparse, pages, examined, covered, eligible, records): (bool, usize, usize, bool, bool, usize), runs: usize, bytes: usize) {
     if !super::access_profile::enabled() { return; }
-    for (counter, value) in COUNTERS.iter().zip([1, sparse as u64, pages as u64, examined as u64, runs as u64, bytes as u64]) {
+    let historical = if sparse { records.saturating_sub(examined) } else { 0 };
+    for (counter, value) in COUNTERS.iter().zip([1, sparse as u64, pages as u64, examined as u64, runs as u64, bytes as u64,
+        covered as u64, eligible as u64, records as u64, historical as u64]) {
         counter.fetch_add(value, Relaxed);
     }
 }
 
 #[cfg(feature = "diagnostics")]
 pub(super) fn report(elapsed_ms: u64, frame: u64) {
-    let [plans_total, sparse_plans_total, range_pages_total, examined_pages_total, selected_runs_total, selected_bytes_total] =
+    let [plans_total, sparse_plans_total, range_pages_total, examined_pages_total, selected_runs_total, selected_bytes_total,
+        covered_plans_total, eligible_plans_total, journal_records_total, historical_records_elided_total] =
         std::array::from_fn(|i| COUNTERS[i].load(Relaxed));
-    tracing::info!(target: "victory_memory::dirty_ranges", schema = 1u64, elapsed_ms, frame,
+    tracing::info!(target: "victory_memory::dirty_ranges", schema = 2u64, elapsed_ms, frame,
         plans_total, sparse_plans_total, range_pages_total, examined_pages_total,
-        selected_runs_total, selected_bytes_total, "shadow.dirty.summary");
+        selected_runs_total, selected_bytes_total, covered_plans_total, eligible_plans_total,
+        journal_records_total, historical_records_elided_total, "shadow.dirty.summary");
 }
 
 #[cfg(test)]
@@ -121,7 +150,7 @@ mod tests {
         assert_eq!(a.runs, b.runs);
         assert_eq!(a.again_at, b.again_at);
         assert_eq!(dense, sparse);
-        assert_eq!(b.examined, writes.len());
+        assert_eq!(b.examined, 4);
         assert_eq!(b.runs, [(11, 2 * PAGE, true), (10 * PAGE, 11 * PAGE, true), (31 * PAGE, s.to, true)]);
         assert_eq!((sparse[0], sparse[1], sparse[31]), (0, 200, 0));
     }
@@ -169,6 +198,42 @@ mod tests {
     }
 
     #[test]
+    fn dense_history_with_few_recent_records_is_sparse() {
+        let s = scan(100);
+        let writes: Vec<_> = (0..32).map(|p| (p, if p == 1 || p == 31 { 101 } else { 100 })).collect();
+        let mut dense = vec![0; 32];
+        dense[1] = 150; // Even a recent record may already be taken.
+        let mut sparse = dense.clone();
+        let a = s.select(&mut dense, &writes, false);
+        let b = s.select(&mut sparse, &writes, true);
+        assert!(b.sparse);
+        assert_eq!(b.examined, 2);
+        assert_eq!((a.runs, a.again_at, dense), (b.runs, b.again_at, sparse));
+    }
+
+    #[test]
+    fn full_historical_journal_needs_no_stamp_access() {
+        let s = scan(100);
+        let writes: Vec<_> = (0..32).map(|p| (p, 100)).collect();
+        let mut copied = vec![0; 32];
+        let p = s.select(&mut copied, &writes, true);
+        assert!(p.sparse && p.examined == 0 && p.runs.is_empty() && p.again_at.is_empty());
+        assert_eq!(copied, vec![0; 32]);
+    }
+
+    #[test]
+    fn a_single_covered_page_with_only_history_is_sparse() {
+        let s = Scan { start: 0, end: PAGE, from: 10, to: PAGE - 1, now: 200, ranged: 100 };
+        let mut copied = [0];
+        let p = s.select(&mut copied, &[(0, 99)], true);
+        assert!(p.sparse && p.examined == 0 && p.runs.is_empty());
+        let p = s.select(&mut copied, &[(0, 101)], true);
+        assert!(!p.sparse && p.examined == 1);
+        assert_eq!(p.runs, [(10, PAGE - 1, true)]);
+        assert_eq!(copied, [0]);
+    }
+
+    #[test]
     fn randomized_sparse_and_dense_are_equivalent() {
         let mut seed = 123u64;
         let mut next = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); seed >> 32 };
@@ -176,7 +241,8 @@ mod tests {
             let s = scan(1 + next() % 100);
             let mut a: Vec<u64> = (0..32).map(|_| next() % 200).collect();
             let mut b = a.clone();
-            let writes: Vec<(usize, u64)> = (0..32).filter_map(|p| (next() % 8 == 0).then(|| (p, next() % 200))).collect();
+            let density = 1 + next() % 8;
+            let writes: Vec<(usize, u64)> = (0..32).filter_map(|p| (next() % 8 < density).then(|| (p, next() % 200))).collect();
             let dense = s.select(&mut a, &writes, false);
             let sparse = s.select(&mut b, &writes, true);
             assert_eq!((dense.runs, dense.again_at, a), (sparse.runs, sparse.again_at, b));

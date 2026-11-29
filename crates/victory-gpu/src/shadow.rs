@@ -4164,7 +4164,7 @@ impl Shadow {
         };
         let plan = scan.select(&mut copied, written, sparse);
         #[cfg(feature = "diagnostics")]
-        let work = (plan.sparse, scan.pages(), plan.examined);
+        let work = (plan.sparse, scan.pages(), plan.examined, ranged != 0, sparse, written.len());
         // Keep the original 4 KiB refinement and copy execution unchanged.
         let runs = by_parts(plan.runs, &plan.again_at, &crate::watch::parts_written(&plan.again_at));
         #[cfg(feature = "diagnostics")]
