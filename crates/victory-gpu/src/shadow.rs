@@ -29,6 +29,7 @@ pub(crate) mod access_profile;
 #[cfg(feature = "diagnostics")]
 mod version_profile;
 mod canonical_registry;
+mod dirty_ranges;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -4150,58 +4151,27 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
-        let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writes = written.iter().peekable();
-        // Pages the range holds in part are never noted in `copied`, and
-        // were copied again at every refresh of the range, written or not:
-        // of the heap's buffer views alone two ends for each of 4,400
-        // copies, every frame. A range that was taken whole, and not written
-        // since, is as it was.
+        // A range already taken whole supplies the existing lower bound for
+        // partial pages, without changing the per-page journal semantics.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
-                }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                // Cut where pages taken before meet pages never taken.
-                let again = taken != 0;
-                if again {
-                    again_at.push((page, taken));
-                }
-                if let Some((first, known)) = run
-                    && known != again
-                {
-                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-                    run = None;
-                }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-            }
-        }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
-        }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let sparse = ranged != 0 && self.registration.as_ref()
+            .is_some_and(|b| b.contains(from as u64, (to - from) as u64))
+            && crate::toggled!("VICTORY_DIRTY_SPARSE");
+        let scan = dirty_ranges::Scan {
+            start: self.start as usize, end: (self.start + self.len) as usize,
+            from, to, now, ranged,
+        };
+        let plan = scan.select(&mut copied, written, sparse);
+        #[cfg(feature = "diagnostics")]
+        let work = (plan.sparse, scan.pages(), plan.examined);
+        // Keep the original 4 KiB refinement and copy execution unchanged.
+        let runs = by_parts(plan.runs, &plan.again_at, &crate::watch::parts_written(&plan.again_at));
+        #[cfg(feature = "diagnostics")]
+        let run_count = runs.len();
         let bytes = self.take_all(runs);
+        #[cfg(feature = "diagnostics")]
+        dirty_ranges::note(work, run_count, bytes);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());

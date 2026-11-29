@@ -12,7 +12,7 @@ const PERIOD_MS: u64 = 10_000;
 static CREATED: AtomicU64 = AtomicU64::new(0);
 static RETIRED: AtomicU64 = AtomicU64::new(0);
 
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_PROFILE").is_some_and(|v| v == "1"))
 }
@@ -237,6 +237,7 @@ pub(crate) fn report() {
     }
     rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.score()));
     let frame = crate::queue::presented();
+    super::dirty_ranges::report(now, frame as u64);
     tracing::info!(target: "victory_memory::canonical_registry", schema = 1u64, elapsed_ms = now, frame,
         registered = canonical.registered, bound = canonical.bound, invalid_bindings = canonical.invalid,
         logical_bytes = canonical.logical_bytes, virtual_union_bytes = canonical.union_bytes,

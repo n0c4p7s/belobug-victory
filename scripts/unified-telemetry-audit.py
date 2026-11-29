@@ -103,6 +103,23 @@ def canonical_audit(lines):
             'limitations': 'Registered virtual spans only; no physical alias or freshness proof.'}
 
 
+def dirty_audit(lines):
+    rows = []
+    malformed = 0
+    required = ('elapsed_ms', 'plans_total', 'sparse_plans_total', 'range_pages_total',
+                'examined_pages_total', 'selected_runs_total', 'selected_bytes_total')
+    for line in lines:
+        if 'shadow.dirty.summary' not in line:
+            continue
+        r = fields(line)
+        if r.get('schema') != 1 or not all(type(r.get(k)) is int and r[k] >= 0 for k in required):
+            malformed += 1
+            continue
+        rows.append(r)
+    return {'reports': len(rows), 'malformed': malformed, 'last': rows[-1] if rows else None,
+            'limitations': 'Relaxed cumulative counters, not an atomic snapshot. Examined pages count planner decisions only, not journal work, validation, physical traffic or elapsed time.'}
+
+
 def pso_audit(lines):
     active = {}
     finished = collections.defaultdict(list)
@@ -201,6 +218,7 @@ def main():
             meta, summary = session.obj('session.json'), session.obj('summary.json')
             pso = pso_audit(session.logs())
             canonical = canonical_audit(session.logs())
+            dirty = dirty_audit(session.logs())
         finally:
             session.close()
         diagnostic_args = [args.session, '--visual', args.visual, '--start', args.present_start]
@@ -215,11 +233,11 @@ def main():
         result = {'schema': 1, 'session': str(args.session), 'identity': {
             k: meta.get(k) for k in ('git_commit', 'git_dirty', 'binary_sha256', 'mode')},
             'settings': meta.get('settings', {}), 'capture': summary,
-            'pso': pso, 'audits': audits, 'canonical_registry': canonical,
+            'pso': pso, 'audits': audits, 'canonical_registry': canonical, 'dirty_range_tracking': dirty,
             'coverage': {'pso': 'available' if pso['begin'] else 'no_records',
                          **{k: v['status'] for k, v in audits.items()},
                          'canonical_resource_registry': 'available' if canonical['reports'] else 'no_records',
-                         'dirty_range_tracking': 'not_implemented_at_base',
+                         'dirty_range_tracking': 'available' if dirty['reports'] else 'no_records',
                          'refresh_deduplication': 'not_implemented_at_base'},
             'limitations': ['Present window uses time after first host Present; version window uses shadow host elapsed_ms. PSO and shadow audit cover the full session.',
                             'No clock alignment, physical alias proof, visual correctness proof or automatic optimization decision.',
