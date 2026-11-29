@@ -211,6 +211,44 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// The directory caches GPU addresses for the process lifetime. A new
+/// arena may not replace a previously numbered page or copy. Hold MEMORY
+/// through registration so an address cannot be numbered in between.
+/// The allocation is still unpublished; no upload arena lock is held.
+pub(crate) fn admit_upload_arena(owner: &Arc<crate::inplace::selective::SelectiveZeroCopyBuffer>) -> bool {
+    let start = owner.cpu_address() as u64;
+    let len = owner.size();
+    let Some(end) = start.checked_add(len) else { return false };
+    if !owner.is_upload_arena() || len == 0 || start % PAGE != 0 || end % PAGE != 0
+        || start / PAGE < 0x1_0000 || end / PAGE > u64::from(MEMORY_PAGES) - 1 {
+        #[cfg(test)]
+        eprintln!("zero-copy admission: directory bounds: start={start:#x}, end={end:#x}, MEMORY_PAGES={MEMORY_PAGES:#x}");
+        return false;
+    }
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let pages = start / PAGE..end / PAGE;
+    if let Some(m) = guard.as_ref() {
+        if pages.clone().any(|p| m.copy_of(p).is_some() || m.pages.contains_key(&p))
+            || m.copies.iter().any(|s| {
+                let (at, bytes) = s.span();
+                at < end && start < at.saturating_add(bytes)
+            }) {
+            #[cfg(test)]
+            eprintln!("zero-copy admission: cached directory page or copy overlaps");
+            return false;
+        }
+    }
+    if !crate::shadow::register_owned_upload(owner) {
+        #[cfg(test)]
+        eprintln!("zero-copy admission: canonical registration refused");
+        return false;
+    }
+    if let Some(m) = guard.as_mut() {
+        for p in pages { m.refused.remove(&p); }
+    }
+    true
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -287,6 +325,13 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
+        // The owned section itself proves the mapping is live and committed.
+        // It is not MEM_WRITE_WATCH memory; do not guard it just to discover
+        // that fact. Only the producer's current canonical binding qualifies.
+        if crate::upload::selective_enabled()
+            && crate::shadow::peek(at as u64, PAGE).is_some_and(|s| s.owned_upload()) {
+            return true;
+        }
         let ours = crate::texture::committed(at as *const u8, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {

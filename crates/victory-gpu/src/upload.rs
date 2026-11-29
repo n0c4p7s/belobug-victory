@@ -13,7 +13,8 @@
 //! address for good, so the same addresses must stay the same copy.
 //! `VICTORY_UPLOAD_LOW=0`: from the process heap, as before.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use crate::inplace::selective::{SelectiveZeroCopyBuffer, UPLOAD_ARENA};
 
 /// What blocks are cut on: a page of the directory of memory by address.
 const BLOCK: usize = 64 << 10;
@@ -24,9 +25,16 @@ struct Arena {
     at: usize,
     /// Per block whether it is handed out.
     taken: Vec<bool>,
+    // The address directory retains its binding for the process lifetime.
+    // Keep the section mapped even if a Shadow is ever detached.
+    _owner: Option<Arc<SelectiveZeroCopyBuffer>>,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
+// Serialize only creation, not allocations from existing arenas. Do not
+// hold ARENAS while admitting a section: Memory::named_in_upload takes it
+// with the memory-directory mutex already held.
+static NEW_ARENA: Mutex<()> = Mutex::new(());
 
 /// Upload memory of one request, zeroed, given back when dropped.
 pub(crate) struct Upload(Kind);
@@ -40,6 +48,13 @@ enum Kind {
 fn low() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_LOW").is_none_or(|v| v != "0"))
+}
+
+/// Experimental synchronous, CPU-written/GPU-read upload producer only.
+/// Off by default. In particular, this does not turn the relay off.
+pub(crate) fn selective_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SELECTIVE_ZERO_COPY_UPLOAD").is_some_and(|v| v == "1"))
 }
 
 /// The first place of `n` free blocks side by side.
@@ -87,31 +102,76 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
     (at != 0).then_some(at)
 }
 
+/// Called with ARENAS held. The list owns these blocks until its existing
+/// reset/retirement path drops Upload; neither reuse nor zeroing changes.
+fn take(arenas: &mut [Arena], len: usize, n: usize) -> Option<Upload> {
+    let (arena, first) = arenas.iter_mut().find_map(|arena| {
+        let first = gap(&arena.taken, n)?;
+        Some((arena, first))
+    })?;
+    arena.taken[first..first + n].fill(true);
+    let at = arena.at + first * BLOCK;
+    // SAFETY: the blocks are the arena's and nobody else's now.
+    unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+    Some(Upload(Kind::Low(at, len)))
+}
+
+fn new_arena(blocks: usize) -> Option<Arena> {
+    let bytes = blocks.checked_mul(BLOCK)?;
+    // Only standard-sized, fresh arenas. No conversion of a published
+    // address, no arbitrary alias, no change to the title's own allocator.
+    if selective_enabled() && bytes as u64 == UPLOAD_ARENA {
+        match SelectiveZeroCopyBuffer::try_new_upload_arena(bytes as u64) {
+            Ok(owner) if owner.admit_upload_arena() => {
+                let at = owner.cpu_address() as usize;
+                tracing::info!(at = format_args!("{at:#x}"), bytes, "selective zero-copy upload arena bound");
+                return Some(Arena { at, taken: vec![false; blocks], _owner: Some(owner) });
+            }
+            Ok(_) => {
+                #[cfg(test)]
+                eprintln!("zero-copy: allocation succeeded, admission refused; ordinary upload arena");
+                tracing::info!(bytes, "selective zero-copy upload admission refused; ordinary upload arena");
+            }
+            Err(reason) => {
+                #[cfg(test)]
+                eprintln!("zero-copy: allocation refused: {reason:?}; ordinary upload arena");
+                tracing::info!(?reason, bytes, "selective zero-copy upload allocation refused; ordinary upload arena");
+            }
+        }
+    }
+    let at = reserve(bytes)?;
+    crate::shadow::register(at, at as u64, bytes as u64);
+    tracing::info!(at = format_args!("{at:#x}"), bytes, "memory for lists' uploads, where shaders reach it by address");
+    Some(Arena { at, taken: vec![false; blocks], _owner: None })
+}
+
 impl Upload {
     pub(crate) fn new(len: usize) -> Option<Upload> {
         if !low() {
             return Some(Upload(Kind::Heap(vec![0; len])));
         }
         let n = len.max(1).div_ceil(BLOCK);
+        // Preserve the original lock order and fast path with the feature off.
+        if !selective_enabled() {
+            let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(upload) = take(&mut arenas, len, n) { return Some(upload); }
+            arenas.push(new_arena(n.max(ARENA / BLOCK))?);
+            return take(&mut arenas, len, n);
+        }
+        {
+            let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(upload) = take(&mut arenas, len, n) { return Some(upload); }
+        }
+        let _creating = NEW_ARENA.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(upload) = take(&mut arenas, len, n) { return Some(upload); }
+        }
+        // No ARENAS lock here: admission takes MEMORY, then the shadow maps.
+        let arena = new_arena(n.max(ARENA / BLOCK))?;
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.taken, n)?)));
-        let (a, first) = match found {
-            Some(place) => place,
-            None => {
-                let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
-                crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
-                tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
-                (arenas.len() - 1, 0)
-            }
-        };
-        let arena = &mut arenas[a];
-        arena.taken[first..first + n].fill(true);
-        let at = arena.at + first * BLOCK;
-        // SAFETY: the blocks are the arena's and nobody else's now.
-        unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
-        Some(Upload(Kind::Low(at, len)))
+        arenas.push(arena);
+        take(&mut arenas, len, n)
     }
 
     pub(crate) fn start(&mut self) -> *mut u8 {

@@ -3164,6 +3164,13 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// The exact producer-owned arena, not any of the legacy in-place
+    /// paths. A detached canonical binding cannot establish admission.
+    pub(crate) fn owned_upload(&self) -> bool {
+        self._owned_zero_copy.as_ref().is_some_and(|owner| owner.is_upload_arena())
+            && self.registration.as_ref().is_some_and(|binding| binding.contains(self.start, self.len))
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -5153,10 +5160,50 @@ pub(crate) unsafe fn bind_owned_zero_copy(resource: usize, owner: &Arc<crate::in
     let mut map = buffers();
     if !owned_binding_candidate(&map, key, end) || !owner.claim() { return false; }
     let entry = map.get_mut(&key).expect("the exact entry was checked under the same lock");
+    attach_owned(entry, owner);
+    true
+}
+
+fn attach_owned(entry: &mut Entry, owner: &Arc<crate::inplace::selective::SelectiveZeroCopyBuffer>) {
+    let start = owner.cpu_address() as u64;
+    let len = owner.size();
     crate::inplace::counted(false, len);
     let mut shadow = Shadow::placed(owner.placed(), start, len, false);
     shadow._owned_zero_copy = Some(owner.clone());
     entry.attach(shadow);
+}
+
+/// A fresh, unpublished upload arena has no registered buffer yet. Create
+/// its registration and binding atomically. Reject known overlapping views
+/// rather than replacing existing shadows or invalidating cached objects.
+/// Called with the address directory held, without the upload arena lock.
+pub(crate) fn register_owned_upload(owner: &Arc<crate::inplace::selective::SelectiveZeroCopyBuffer>) -> bool {
+    if !owner.is_upload_arena() || crate::host::late() { return false; }
+    let start = owner.cpu_address() as u64;
+    let len = owner.size();
+    let Some(end) = start.checked_add(len) else { return false };
+    let mut map = buffers();
+    if map.iter().any(|(key, entry)| key.0 < end && start < entry.end) {
+        #[cfg(test)]
+        eprintln!("zero-copy admission: registered buffer overlaps");
+        return false;
+    }
+    let overlaps = |&(at, bytes): &(u64, u64)| at < end && start < at.saturating_add(bytes);
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    if loose.keys().any(overlaps) {
+        #[cfg(test)]
+        eprintln!("zero-copy admission: loose shadow overlaps");
+        return false;
+    }
+    let exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    if exact.1.keys().any(overlaps) || !owner.claim() {
+        #[cfg(test)]
+        eprintln!("zero-copy admission: exact shadow overlaps or owner already claimed");
+        return false;
+    }
+    let mut entry = Entry::new(start, end);
+    attach_owned(&mut entry, owner);
+    map.insert((start, start as usize), entry);
     true
 }
 

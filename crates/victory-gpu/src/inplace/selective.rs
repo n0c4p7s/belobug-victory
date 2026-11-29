@@ -8,6 +8,16 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource, ID3D12H
 
 const MAX_BUFFER: u64 = 16 << 20;
 const MAX_LIVE: u64 = 128 << 20;
+// Match the ordinary upload arena and the loose-window grid. Keep a whole
+// arena inside one window; a request for a larger arena stays copied.
+pub(crate) const UPLOAD_ARENA: u64 = 4 << 20;
+const UPLOAD_LOW: u64 = 1 << 32;
+const UPLOAD_HIGH: u64 = 1 << 37;
+
+fn valid_upload_range(start: u64, size: u64) -> bool {
+    size == UPLOAD_ARENA && start >= UPLOAD_LOW && start.is_multiple_of(UPLOAD_ARENA)
+        && start.checked_add(size).is_some_and(|end| end <= UPLOAD_HIGH)
+}
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static CREATED: AtomicU64 = AtomicU64::new(0);
@@ -72,6 +82,7 @@ pub struct SelectiveZeroCopyBuffer {
     mapping: Mapping,
     size: u64,
     claimed: AtomicBool,
+    upload_arena: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded. The mapping is only exposed as a
@@ -84,17 +95,27 @@ impl SelectiveZeroCopyBuffer {
     /// Explicit allocation on the renderer's device. No ordinary allocation
     /// is silently redirected. Callers can fall back on any refusal.
     pub fn try_new(size: u64) -> Result<Arc<Self>, ZeroCopyRefusal> {
+        Self::try_new_kind(size, false)
+    }
+
+    /// Only the ordinary, renderer-owned, process-lifetime upload arena.
+    /// Never substitute this for the title's general allocator.
+    pub(crate) fn try_new_upload_arena(size: u64) -> Result<Arc<Self>, ZeroCopyRefusal> {
+        Self::try_new_kind(size, true)
+    }
+
+    fn try_new_kind(size: u64, upload_arena: bool) -> Result<Arc<Self>, ZeroCopyRefusal> {
         ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-        if !valid_size(size) { return Err(ZeroCopyRefusal::Size); }
+        if !valid_size(size) || (upload_arena && size != UPLOAD_ARENA) { return Err(ZeroCopyRefusal::Size); }
         if crate::host::late() { return Err(ZeroCopyRefusal::AsyncSubmission); }
         let host = crate::host::host().ok_or(ZeroCopyRefusal::NoHost)?;
-        let buffer = Self::new_on(&host.device, size)?;
+        let buffer = Self::new_on(&host.device, size, upload_arena)?;
         CREATED.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(buffer))
     }
 
-    fn new_on(device: &ID3D12Device, size: u64) -> Result<Self, ZeroCopyRefusal> {
-        if !valid_size(size) { return Err(ZeroCopyRefusal::Size); }
+    fn new_on(device: &ID3D12Device, size: u64, upload_arena: bool) -> Result<Self, ZeroCopyRefusal> {
+        if !valid_size(size) || (upload_arena && size != UPLOAD_ARENA) { return Err(ZeroCopyRefusal::Size); }
         let reservation = Reservation::try_new(&LIVE, size, MAX_LIVE).ok_or(ZeroCopyRefusal::Budget)?;
         // SAFETY: anonymous committed section of a bounded size; no existing
         // allocation or protection is modified. The handle is owned below.
@@ -103,21 +124,109 @@ impl SelectiveZeroCopyBuffer {
                 std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0,
                 size as u32, std::ptr::null())
         };
-        if handle.is_null() { return Err(ZeroCopyRefusal::CreateSection); }
+        if handle.is_null() {
+            #[cfg(test)]
+            if upload_arena { eprintln!("zero-copy: CreateFileMappingW: {}", std::io::Error::last_os_error()); }
+            return Err(ZeroCopyRefusal::CreateSection);
+        }
         let mut mapping = Mapping { handle: handle as usize, at: 0, _reservation: reservation };
-        // SAFETY: view of our own live section, exactly its size.
-        let view = unsafe { mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, size as usize) };
-        if view.Value.is_null() { return Err(ZeroCopyRefusal::MapSection); }
+        // SAFETY: view of our own live section, exactly its size. For an
+        // upload arena the shader address directory also constrains the CPU
+        // address. Never publish an unconstrained mapping as upload memory.
+        let view = if upload_arena {
+            let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: UPLOAD_LOW as usize as *mut _,
+                HighestEndingAddress: (UPLOAD_HIGH - 1) as usize as *mut _,
+                Alignment: UPLOAD_ARENA as usize,
+            };
+            let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            // Reserve exactly one aligned placeholder first. Address
+            // requirements are used only for VirtualAlloc2, not for the
+            // subsequent replacement of that placeholder by the section.
+            let process = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+            // SAFETY: reserve fresh address space, without committing pages.
+            let base = unsafe {
+                mem::VirtualAlloc2(process, std::ptr::null_mut(), size as usize,
+                    mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS,
+                    &mut parameter, 1)
+            };
+            if base.is_null() {
+                #[cfg(test)]
+                eprintln!("zero-copy: VirtualAlloc2 placeholder: {}", std::io::Error::last_os_error());
+                return Err(ZeroCopyRefusal::MapSection);
+            }
+            // SAFETY: only release our own, still unmodified placeholder.
+            let release_placeholder = || {
+                if unsafe { mem::VirtualFree(base, 0, mem::MEM_RELEASE) } == 0 {
+                    tracing::warn!(error = %std::io::Error::last_os_error(), "zero-copy placeholder release failed");
+                }
+            };
+            if !valid_upload_range(base as u64, size) {
+                release_placeholder();
+                return Err(ZeroCopyRefusal::MapSection);
+            }
+            // SAFETY: replace exactly the placeholder just reserved; no
+            // extended address parameters are supplied with an explicit base.
+            let view = unsafe {
+                mem::MapViewOfFile3(handle, process, base.cast_const(), 0, size as usize,
+                    mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0)
+            };
+            if view.Value.is_null() {
+                // Capture the failure before cleanup changes GetLastError.
+                #[cfg(test)]
+                eprintln!("zero-copy: MapViewOfFile3 placeholder replacement: {}", std::io::Error::last_os_error());
+                release_placeholder();
+                return Err(ZeroCopyRefusal::MapSection);
+            }
+            // Replacement consumes the placeholder; Mapping owns the view
+            // from here on and unmaps it normally, without preserving it.
+            view
+        } else {
+            unsafe { mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, size as usize) }
+        };
+        if view.Value.is_null() {
+            #[cfg(test)]
+            if upload_arena { eprintln!("zero-copy: MapViewOfFile3: {}", std::io::Error::last_os_error()); }
+            return Err(ZeroCopyRefusal::MapSection);
+        }
         mapping.at = view.Value as usize;
-        let heap = open(device, From::Section(mapping.handle)).map_err(|_| ZeroCopyRefusal::OpenHeap)?;
-        let buffer = place(device, &heap, 0, size).map_err(|_| ZeroCopyRefusal::PlaceBuffer)?;
-        Ok(Self { buffer, heap, mapping, size, claimed: AtomicBool::new(false) })
+        if upload_arena && !valid_upload_range(mapping.at as u64, size) {
+            #[cfg(test)]
+            eprintln!("zero-copy: mapped range rejected: start={:#x}, size={:#x}", mapping.at, size);
+            return Err(ZeroCopyRefusal::MapSection);
+        }
+        #[cfg(test)]
+        if upload_arena { eprintln!("zero-copy: mapped start={:#x}, size={:#x}", mapping.at, size); }
+        let heap = open(device, From::Section(mapping.handle)).map_err(|_error| {
+            #[cfg(test)]
+            if upload_arena { eprintln!("zero-copy: OpenExistingHeapFromFileMapping: {:?} ({})", _error.code(), _error); }
+            ZeroCopyRefusal::OpenHeap
+        })?;
+        let buffer = place(device, &heap, 0, size).map_err(|_error| {
+            #[cfg(test)]
+            if upload_arena { eprintln!("zero-copy: CreatePlacedResource: {:?} ({})", _error.code(), _error); }
+            ZeroCopyRefusal::PlaceBuffer
+        })?;
+        Ok(Self { buffer, heap, mapping, size, claimed: AtomicBool::new(false), upload_arena })
     }
 
     /// Address of the owned CPU view. Dereferencing this raw pointer requires
     /// the caller to keep the owner alive and exclude conflicting GPU/CPU use.
     pub fn cpu_address(&self) -> *mut u8 { self.mapping.at as *mut u8 }
     pub fn size(&self) -> u64 { self.size }
+    pub(crate) fn is_upload_arena(&self) -> bool { self.upload_arena }
+
+    /// The upload producer has not published this pointer yet. Admission
+    /// checks cached directory entries and creates the canonical binding
+    /// under the registry lock. The producer keeps the mapping forever.
+    pub(crate) fn admit_upload_arena(self: &Arc<Self>) -> bool {
+        let bound = self.upload_arena && !crate::host::late()
+            && crate::memory::admit_upload_arena(self);
+        note_binding(bound);
+        bound
+    }
 
     /// Attach this allocation to an existing registered buffer, before its
     /// first host lookup. A refusal leaves the normal copy path available.
@@ -133,8 +242,7 @@ impl SelectiveZeroCopyBuffer {
     pub unsafe fn bind_registered(self: &Arc<Self>, resource: usize) -> bool {
         // SAFETY: the public caller supplies the ownership and fence contract.
         let bound = !crate::host::late() && unsafe { crate::shadow::bind_owned_zero_copy(resource, self) };
-        if bound { BOUND.fetch_add(1, Ordering::Relaxed); }
-        else { BIND_REFUSED.fetch_add(1, Ordering::Relaxed); }
+        note_binding(bound);
         bound
     }
 
@@ -148,6 +256,11 @@ impl SelectiveZeroCopyBuffer {
         let gpu = unsafe { self.buffer.GetGPUVirtualAddress() };
         Placed { buffer: self.buffer.clone(), heap: self.heap.clone(), gpu, bias: 0 }
     }
+}
+
+fn note_binding(bound: bool) {
+    if bound { BOUND.fetch_add(1, Ordering::Relaxed); }
+    else { BIND_REFUSED.fetch_add(1, Ordering::Relaxed); }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -175,6 +288,47 @@ mod tests {
     }
 
     #[test]
+    fn selective_zero_copy_upload_address_bounds_and_alignment() {
+        assert!(valid_upload_range(UPLOAD_LOW, UPLOAD_ARENA));
+        assert!(valid_upload_range(UPLOAD_HIGH - UPLOAD_ARENA, UPLOAD_ARENA));
+        assert!(!valid_upload_range(UPLOAD_LOW - UPLOAD_ARENA, UPLOAD_ARENA));
+        assert!(!valid_upload_range(UPLOAD_LOW + K64 as u64, UPLOAD_ARENA));
+        assert!(!valid_upload_range(UPLOAD_HIGH, UPLOAD_ARENA));
+        assert!(!valid_upload_range(UPLOAD_LOW, 2 * UPLOAD_ARENA));
+        assert!(!valid_upload_range(u64::MAX - UPLOAD_ARENA + 1, UPLOAD_ARENA));
+    }
+
+    /// Exercise the actual Upload producer, canonical lookup and GPU read.
+    /// Must run in its own process, with the opt-in switch and no late work.
+    #[test]
+    #[ignore = "requires VICTORY_SELECTIVE_ZERO_COPY_UPLOAD=1 and synchronous submission in its own process"]
+    fn selective_zero_copy_upload_producer_reads_and_reuses_the_same_backing() {
+        assert!(crate::upload::selective_enabled());
+        assert!(!crate::host::late());
+        let host = crate::host::host().expect("a D3D12 device is required");
+        let mut upload = crate::upload::Upload::new(K64).expect("upload allocation");
+        let at = upload.start();
+        let shadow = crate::shadow::find(at as u64, K64 as u64).expect("registered upload");
+        assert!(shadow.owned_upload(), "driver or admission refused direct backing; see fallback log");
+        assert!(valid_upload_range(shadow.span().0, shadow.span().1));
+        assert!(shadow.nothing_new(at as usize, K64));
+        // SAFETY: owned upload range; no GPU work is in flight.
+        unsafe { at.write_bytes(0x59, K64); }
+        assert_eq!(shadow.update(at as usize, K64), 0);
+        let mut rig = super::super::Rig::new(&host.device).unwrap();
+        assert!(rig.fetch(&shadow.buffer, shadow.offset(at as u64), K64).unwrap().iter().all(|&b| b == 0x59));
+        // Rig::fetch has waited for the GPU. Reusing the arena must not
+        // change its canonical shadow or expose bytes of the last request.
+        drop(upload);
+        let mut again = crate::upload::Upload::new(K64).unwrap();
+        assert_eq!(again.start(), at);
+        let same = crate::shadow::find(at as u64, K64 as u64).unwrap();
+        assert!(Arc::ptr_eq(&shadow, &same));
+        assert!(rig.fetch(&same.buffer, same.offset(at as u64), K64).unwrap().iter().all(|&b| b == 0));
+        eprintln!("selective zero-copy upload producer: direct GPU read and reuse verified");
+    }
+
+    #[test]
     fn selective_zero_copy_budget_is_released_and_never_wraps() {
         let live = AtomicU64::new(0);
         let a = Reservation::try_new(&live, 64, 128).unwrap();
@@ -195,7 +349,7 @@ mod tests {
             eprintln!("selective zero-copy: WARP unavailable; device test not exercised");
             return;
         };
-        let owned = SelectiveZeroCopyBuffer::new_on(&device, K64 as u64).unwrap();
+        let owned = SelectiveZeroCopyBuffer::new_on(&device, K64 as u64, false).unwrap();
         let mut rig = super::super::Rig::new(&device).unwrap();
         let src = owned.cpu_address();
         // SAFETY: test owns the section; Rig's fetch and store wait for
