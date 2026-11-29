@@ -1752,7 +1752,11 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new(dynamic_slots::DynamicSlots::new(extra, !sampler && dynamic_slots::enabled())),
+            next: Mutex::new(if !sampler && dynamic_slots::bitmap_enabled() {
+                dynamic_slots::DynamicSlots::new_bitmap(extra)
+            } else {
+                dynamic_slots::DynamicSlots::new(extra, !sampler && dynamic_slots::enabled())
+            }),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
