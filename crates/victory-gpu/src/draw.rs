@@ -24,6 +24,7 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+mod root_table_bindings;
 mod table_cache;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
@@ -425,6 +426,8 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// Exact native root table handles, scoped to the current host recording.
+    root_table_bindings: root_table_bindings::RootTableBindings,
     /// Tables made afresh in this recording, with optional exact keys.
     fresh_tables: table_cache::FreshTables,
     /// The dynamic slots the list holds: title heap, first, count; given
@@ -461,6 +464,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.root_table_bindings.clear();
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -1051,9 +1055,11 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [usize::MAX; 2];
         self.host_heaps_set = false;
+        self.root_table_bindings.clear();
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.root_table_bindings.clear();
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
@@ -1255,6 +1261,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.root_table_bindings.clear();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -1598,6 +1605,7 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
+            self.root_table_bindings.clear();
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -1609,6 +1617,7 @@ impl State {
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
+            self.root_table_bindings.clear_stage(compute);
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -1924,15 +1933,28 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        self.bind_root_table(list, param, handle, compute);
         true
+    }
+
+    /// Only the native binding is deduplicated. All readiness, writes and
+    /// resource ownership have already been handled by the caller.
+    fn bind_root_table(&mut self, list: &HostList, param: u32, handle: D3D12_GPU_DESCRIPTOR_HANDLE, compute: bool) {
+        let write = || {
+            // SAFETY: an open list; the slot is in the bound view heap.
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.SetGraphicsRootDescriptorTable(param, handle);
+                }
+            }
+        };
+        if root_table_bindings::enabled() && !self.tables_gone {
+            self.root_table_bindings.write_if_changed(compute, param, handle.ptr, write);
+        } else {
+            write();
+        }
     }
 
     /// Binds a root SRV as a one-view table
@@ -2007,14 +2029,7 @@ impl State {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        self.bind_root_table(list, param, handle, compute);
         true
     }
 
@@ -4176,6 +4191,8 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        // Do not carry cached arguments across an indirect execution.
+        self.root_table_bindings.clear();
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
