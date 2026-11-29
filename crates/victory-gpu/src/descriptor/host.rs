@@ -2850,12 +2850,23 @@ impl HostHeap {
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
-        } else {
+        } else if !self.copy_null_template(index, NULL_TEXTURE_STAGE) {
             null_view(self.at(index));
             self.put(index);
         }
         self.clear_twin(index);
         self.keep(index, None);
+    }
+
+    /// Copies an immutable CPU-side null descriptor. Never skips the write
+    /// to the destination: its previous contents and ownership can differ.
+    fn copy_null_template(&self, to: u32, which: u32) -> bool {
+        if self.sampler {
+            return false;
+        }
+        let Some(from) = staged(false, which) else { return false };
+        self.copy_from(to, from);
+        true
     }
 
     /// Where the raw twin of slot `index` is made.
@@ -2880,8 +2891,11 @@ impl HostHeap {
         if let Some(made) = self.twins.get(index as usize)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            null_buffer_view(self.at(self.raw + index));
-            self.put(self.raw + index);
+            let to = self.raw + index;
+            if !self.copy_null_template(to, NULL_BUFFER_STAGE) {
+                null_buffer_view(self.at(to));
+                self.put(to);
+            }
         }
     }
 
@@ -2945,8 +2959,10 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
-        null_buffer_view(self.at(index));
-        self.put(index);
+        if !self.copy_null_template(index, NULL_BUFFER_STAGE) {
+            null_buffer_view(self.at(index));
+            self.put(index);
+        }
         self.clear_twin(index);
         self.keep(index, None);
     }
@@ -2989,27 +3005,19 @@ impl HostHeap {
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         let Some(host) = host() else { return };
-        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
-                },
-            },
-        };
-        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-        unsafe {
-            host.device.CreateUnorderedAccessView(
-                None::<&ID3D12Resource>,
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                self.at(index),
-            )
-        };
-        self.put(index);
+        if !self.copy_null_template(index, NULL_UAV_STAGE) {
+            let desc = null_raw_uav_desc();
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    self.at(index),
+                )
+            };
+            self.put(index);
+        }
         self.clear_twin(index);
         self.keep(index, None);
     }
@@ -3475,15 +3483,22 @@ impl HostHeap {
 /// three device losses of 2026-11-25 (play-1125-0203, n02, n03) were reads of
 /// memory no view names. `VICTORY_VIEW_COPY=0`: made in place, as before.
 fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    // 0/1 are mutable per-thread slots; 2/3/4 are immutable shared sources.
+    if which >= NULL_TEXTURE_STAGE
+        && (sampler || which > NULL_UAV_STAGE || !descriptor_update_dedup_enabled())
+    {
+        return None;
+    }
     /// Threads at a time that have slots; more make views in place.
     const THREADS: u32 = 4096;
     struct Stage {
         starts: [usize; 2],
         steps: [usize; 2],
+        null_templates: bool,
         _heaps: [ID3D12DescriptorHeap; 2],
     }
     // SAFETY: descriptor heaps are free-threaded; each thread has slots of
-    // its own.
+    // its own. Shared sources are initialized before publication and immutable.
     unsafe impl Send for Stage {}
     // SAFETY: as above.
     unsafe impl Sync for Stage {}
@@ -3515,20 +3530,28 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
                 return None;
             }
             let host = host()?;
-            let make = |kind: D3D12_DESCRIPTOR_HEAP_TYPE| -> Option<ID3D12DescriptorHeap> {
+            let make = |kind: D3D12_DESCRIPTOR_HEAP_TYPE, slots: u32| -> Option<ID3D12DescriptorHeap> {
                 // SAFETY: plain heap creation.
                 unsafe {
                     host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: kind,
-                        NumDescriptors: 2 * THREADS,
+                        NumDescriptors: slots,
                         ..Default::default()
                     })
                 }
-                .inspect_err(|e| tracing::warn!(error = %e, "no heap to make views in: they are made in place"))
+                .inspect_err(|e| tracing::warn!(error = %e, slots, "no staging heap at requested capacity"))
                 .ok()
             };
             let kinds = [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER];
-            let heaps = [make(kinds[0])?, make(kinds[1])?];
+            let (views, null_templates) = if descriptor_update_dedup_enabled() {
+                match make(kinds[0], 2 * THREADS + 3) {
+                    Some(views) => (views, true),
+                    None => (make(kinds[0], 2 * THREADS)?, false),
+                }
+            } else {
+                (make(kinds[0], 2 * THREADS)?, false)
+            };
+            let heaps = [views, make(kinds[1], 2 * THREADS)?];
             // SAFETY: live heaps, plain queries.
             let (starts, steps) = unsafe {
                 (
@@ -3536,15 +3559,59 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
                     kinds.map(|kind| host.device.GetDescriptorHandleIncrementSize(kind) as usize),
                 )
             };
-            Some(Stage { starts, steps, _heaps: heaps })
+            if null_templates {
+                let at = |which| D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: starts[0] + (2 * THREADS + which - NULL_TEXTURE_STAGE) as usize * steps[0],
+                };
+                null_view(at(NULL_TEXTURE_STAGE));
+                null_buffer_view(at(NULL_BUFFER_STAGE));
+                // SAFETY: a reserved CPU-only descriptor slot, not yet published.
+                unsafe {
+                    host.device.CreateUnorderedAccessView(
+                        None::<&ID3D12Resource>,
+                        None::<&ID3D12Resource>,
+                        Some(&null_raw_uav_desc()),
+                        at(NULL_UAV_STAGE),
+                    );
+                }
+            }
+            Some(Stage { starts, steps, null_templates, _heaps: heaps })
         })
         .as_ref()?;
+    if which >= NULL_TEXTURE_STAGE {
+        return stage.null_templates.then(|| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: stage.starts[0] + (2 * THREADS + which - NULL_TEXTURE_STAGE) as usize * stage.steps[0],
+        });
+    }
     // (A thread that is ending has none any more.)
     let place = PLACE.try_with(|p| p.0).ok().flatten()?;
     let kind = usize::from(sampler);
     Some(D3D12_CPU_DESCRIPTOR_HANDLE {
         ptr: stage.starts[kind] + (2 * place + which) as usize * stage.steps[kind],
     })
+}
+
+const NULL_TEXTURE_STAGE: u32 = 2;
+const NULL_BUFFER_STAGE: u32 = 3;
+const NULL_UAV_STAGE: u32 = 4;
+
+fn descriptor_update_dedup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESCRIPTOR_UPDATE_DEDUP").is_some_and(|v| v == "1"))
+}
+
+fn null_raw_uav_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    }
 }
 
 /// Logs `what` the first time it happens.
@@ -5084,6 +5151,48 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires VICTORY_DESCRIPTOR_UPDATE_DEDUP=1 and a D3D12 device"]
+    fn descriptor_update_dedup_null_templates() {
+        assert!(descriptor_update_dedup_enabled());
+        let host = host().expect("D3D12 host");
+        let sources = [NULL_TEXTURE_STAGE, NULL_BUFFER_STAGE, NULL_UAV_STAGE]
+            .map(|which| staged(false, which).expect("null template").ptr);
+        assert_ne!(sources[0], sources[1]);
+        assert_ne!(sources[0], sources[2]);
+        assert_ne!(sources[1], sources[2]);
+        assert!(staged(true, NULL_TEXTURE_STAGE).is_none());
+        for which in [0, 1] {
+            assert!(!sources.contains(&staged(false, which).unwrap().ptr));
+        }
+        let other = std::thread::spawn(|| {
+            [NULL_TEXTURE_STAGE, NULL_BUFFER_STAGE, NULL_UAV_STAGE]
+                .map(|which| staged(false, which).unwrap().ptr)
+        }).join().unwrap();
+        assert_eq!(sources, other);
+        let heap = HostHeap::new(false, 4).expect("native view heap");
+        let index = heap.dynamic(1).unwrap();
+        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        for which in [NULL_TEXTURE_STAGE, NULL_BUFFER_STAGE, NULL_UAV_STAGE] {
+            assert!(heap.copy_null_template(index, which));
+        }
+        heap.raw_at(index, &buffer, 64, 1024);
+        assert!(heap.kept_in(index).is_some());
+        heap.make_null(index);
+        assert!(heap.kept_in(index).is_none());
+        heap.raw_at(index, &buffer, 64, 1024);
+        heap.null_raw_at(index);
+        assert!(heap.kept_in(index).is_none());
+        heap.raw_at(index, &buffer, 64, 1024);
+        heap.null_raw_uav_at(index);
+        assert!(heap.kept_in(index).is_none());
+        assert_eq!(sources, [NULL_TEXTURE_STAGE, NULL_BUFFER_STAGE, NULL_UAV_STAGE]
+            .map(|which| staged(false, which).unwrap().ptr));
+        heap.release(index, 1);
+        // SAFETY: live device, plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.
@@ -5432,8 +5541,8 @@ mod tests {
         // beside the heap (WARP's point to an object of their own, made anew
         // each time), or those of the same view made in place (AMD's name
         // the slot they are in, and change as they are copied in).
-        let copied_as_made = |made_in_place: &dyn Fn()| {
-            let (slot, beside) = (bytes(heap.cpu(index)), bytes(staged(false, 0).unwrap()));
+        let copied_as_made = |made_in_place: &dyn Fn(), source| {
+            let (slot, beside) = (bytes(heap.cpu(index)), bytes(source));
             made_in_place();
             slot == beside || slot == bytes(heap.cpu(index))
         };
@@ -5453,9 +5562,10 @@ mod tests {
         };
         // SAFETY: a slot of our heap and a live buffer covering the range.
         let raw = || unsafe { host.device.CreateShaderResourceView(&buffer, Some(&desc), heap.cpu(index)) };
-        assert!(copied_as_made(&raw), "copied as it was made");
+        assert!(copied_as_made(&raw, staged(false, 0).unwrap()), "copied as it was made");
         heap.null_raw_at(index);
-        assert!(copied_as_made(&|| null_buffer_view(heap.cpu(index))), "another view since, copied as it was made");
+        let source = staged(false, NULL_BUFFER_STAGE).unwrap_or_else(|| staged(false, 0).unwrap());
+        assert!(copied_as_made(&|| null_buffer_view(heap.cpu(index)), source), "another view since, copied as it was made");
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
