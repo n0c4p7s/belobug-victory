@@ -45,3 +45,12 @@ Fonte: ZIP `stdout-000000.zip` (7 file), sessione iniziata 13:21:41.520729 UTC; 
 
 ## Come riprendere da una nuova chat
 Aprire il progetto Belobug GTAVI, chiedere di leggere `docs/belobug-victory_CONTEXT.md` nel branch `diagnostic-baseline` del repository privato, verificare HEAD e diff rispetto all'ultimo commit documentato, continuare dalla prima priorità non completata. Il commit contenente questo file rappresenta il nuovo checkpoint, non il precedente SHA remoto. Aggiornare stato, benchmark, evidenze, modifiche, verifiche e next step a ogni commit/push; mantenere la cronologia essenziale via Git, non duplicare tutta la chat.
+
+## Pipeline Critical Path Analysis v1 — nuova implementazione
+- Ramo `diagnostic-baseline` consultato direttamente su GitHub; sorgenti pipeline e documento di handoff presenti. Non è stato effettuato alcun push dall'assistente.
+- `victory-pso-profile-v1.patch`: profiler per worker, opt-in `VICTORY_PSO_PROFILE=1` in build diagnostics. Registra inizio/fine job, tempo in coda dalla prima accodatura e dalla promozione REQUESTED (se avvenuta prima della presa in carico), shader, apertura libreria, acquisizione guardie e registro chiamate, load/create/store, tempo totale e post-job save >=1 ms. I residui del totale includono preparazione root signature e altri costi non isolati.
+- Nessun nuovo mutex globale, modifica a scheduling, attese, cache, priorità o semantica rendering. Contatori locali al thread; log al confine dei job, non dentro le nuove sezioni di misura dei lock. Un job sospeso può non produrre il record finale; non è un watchdog. Il fallback sincrono non è profilato per job.
+- Verifica: git apply e reverse check sugli estratti esatti del sorgente; compilazione Windows e runtime ancora da verificare. Nessun incremento FPS dimostrato.
+- Prossimo test controllato su workload D3D12 autorizzato: confrontare priorità default con `VICTORY_PIPELINE_LOWEST=0` (BELOW_NORMAL invece di LOWEST per worker ordinari), una sola variazione, mantenendo il profiler attivo in entrambi i test. Distinguere queue delay, driver load, save e pressione RAM. Solo dopo decidere eventuale scheduling funzionale.
+
+- Aggiornamento v1.1: corretto hunk di library.rs. Applicazione e compilazione Windows confermate dall'utente. Validazione runtime e prestazionale ancora da effettuare.

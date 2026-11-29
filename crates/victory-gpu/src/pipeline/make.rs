@@ -28,12 +28,15 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+pub(super) mod profile;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    queued_at_us: AtomicU64,
+    requested_at_us: AtomicU64,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
@@ -64,6 +67,8 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            queued_at_us: AtomicU64::new(0),
+            requested_at_us: AtomicU64::new(0),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -561,6 +566,15 @@ impl Queue {
         if prev >= priority {
             return None;
         }
+        if profile::on() {
+            let now = crate::host::now_us().saturating_add(1);
+            if prev == NOT_QUEUED {
+                p.queued_at_us.store(now, Ordering::Relaxed);
+            }
+            if priority == REQUESTED {
+                p.requested_at_us.store(now, Ordering::Relaxed);
+            }
+        }
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
@@ -688,22 +702,28 @@ fn spawn_worker(screens_only: bool) -> bool {
             }
             loop {
                 let p = next(screens_only);
+                let timing = profile::begin_job(slot, &p.key,
+                    p.queued_at_us.load(Ordering::Relaxed),
+                    p.requested_at_us.load(Ordering::Relaxed), screens_only);
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
                     let _compile = Compile::begin(slot, &p, screens_only);
                     p.make();
                 }
+                profile::end_job(timing, slot, &p.key, p.made.get().is_some_and(|v| v.is_some()));
                 if p.was_slow.load(Ordering::Relaxed) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     queue.slow_now -= 1;
                     AVAILABLE.notify_all();
                 }
+                let save_started = profile::on().then(Instant::now);
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                     drained();
                 } else {
                     super::library::save(false);
                 }
+                profile::after_save(save_started, slot);
             }
         });
     if let Err(e) = spawned {

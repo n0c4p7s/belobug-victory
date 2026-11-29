@@ -520,22 +520,31 @@ pub(crate) fn pipeline(
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    use super::make::profile::{Stage, Timer};
     let create = || {
+        let _profile = Timer::new(Stage::Create);
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
         create()
     };
     let wide = HSTRING::from(name);
-    let Some(library) = library() else {
+    let library = {
+        let _profile = Timer::new(Stage::Open);
+        library()
+    };
+    let Some(library) = library else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
     let began = std::time::Instant::now();
     let loaded = {
         let mut loading = crate::timeline::span("pipeline: acquire library load guards");
+        let guard_timer = Timer::new(Stage::LoadGuard);
         let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
+        drop(guard_timer);
         loading.next("pipeline: load a PSO from the driver library");
+        let _profile = Timer::new(Stage::Load);
         load(&library.library, PCWSTR(wide.as_ptr()))
     };
     // The load read the library's file (see `trim`).
@@ -566,10 +575,13 @@ pub(crate) fn pipeline(
         )
     });
     let mut storing = crate::timeline::span("pipeline: acquire library store guards");
+    let guard_timer = Timer::new(Stage::StoreGuard);
     let _all = one_call();
     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
     let _call = call("store", name);
+    drop(guard_timer);
     storing.next("pipeline: store a PSO in the driver library");
+    let _profile = Timer::new(Stage::Store);
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
     if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {

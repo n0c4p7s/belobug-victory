@@ -450,6 +450,7 @@ impl HostPipeline {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         {
+            let _profile = super::make::profile::Timer::new(super::make::profile::Stage::Shaders);
             let _shaders = crate::timeline::span("pipeline: get translated shaders");
             for (s, _) in &stages {
                 s.translated()?;
