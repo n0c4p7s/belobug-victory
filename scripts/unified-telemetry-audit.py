@@ -140,6 +140,23 @@ def refresh_dedup_audit(lines):
             'limitations': 'Recording and submission counters have different populations. Do not add them or interpret logical request bytes as physical transfers avoided. No freshness or fence proof.'}
 
 
+def selective_zero_copy_audit(lines):
+    rows = []
+    malformed = 0
+    required = ('elapsed_ms', 'allocation_attempts_total', 'allocations_total',
+                'bindings_total', 'binding_refusals_total', 'live_owned_bytes')
+    for line in lines:
+        if 'shadow.selective_zero_copy.summary' not in line:
+            continue
+        r = fields(line)
+        if r.get('schema') != 1 or not all(type(r.get(k)) is int and r[k] >= 0 for k in required):
+            malformed += 1
+            continue
+        rows.append(r)
+    return {'reports': len(rows), 'malformed': malformed, 'last': rows[-1] if rows else None,
+            'limitations': 'Explicit owned API only; zero allocations or bindings means no observed use. Live bytes are logical reserved bytes, not physical RAM savings. No proof of fences or alias safety.'}
+
+
 def pso_audit(lines):
     active = {}
     finished = collections.defaultdict(list)
@@ -240,6 +257,7 @@ def main():
             canonical = canonical_audit(session.logs())
             dirty = dirty_audit(session.logs())
             dedup = refresh_dedup_audit(session.logs())
+            zero_copy = selective_zero_copy_audit(session.logs())
         finally:
             session.close()
         diagnostic_args = [args.session, '--visual', args.visual, '--start', args.present_start]
@@ -255,12 +273,13 @@ def main():
             k: meta.get(k) for k in ('git_commit', 'git_dirty', 'binary_sha256', 'mode')},
             'settings': meta.get('settings', {}), 'capture': summary,
             'pso': pso, 'audits': audits, 'canonical_registry': canonical, 'dirty_range_tracking': dirty,
-            'refresh_deduplication': dedup,
+            'refresh_deduplication': dedup, 'selective_zero_copy': zero_copy,
             'coverage': {'pso': 'available' if pso['begin'] else 'no_records',
                          **{k: v['status'] for k, v in audits.items()},
                          'canonical_resource_registry': 'available' if canonical['reports'] else 'no_records',
                          'dirty_range_tracking': 'available' if dirty['reports'] else 'no_records',
-                         'refresh_deduplication': 'available' if dedup['reports'] else 'no_records'},
+                         'refresh_deduplication': 'available' if dedup['reports'] else 'no_records',
+                         'selective_zero_copy': 'available' if zero_copy['reports'] else 'no_records'},
             'limitations': ['Present window uses time after first host Present; version window uses shadow host elapsed_ms. PSO and shadow audit cover the full session.',
                             'No clock alignment, physical alias proof, visual correctness proof or automatic optimization decision.',
                             'Future component counters must be added with their implementations; no new runtime instrumentation is enabled by this script.']}

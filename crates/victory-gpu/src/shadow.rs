@@ -113,6 +113,8 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    // Last field: keep the dedicated CPU view alive through Shadow drop.
+    _owned_zero_copy: Option<Arc<crate::inplace::selective::SelectiveZeroCopyBuffer>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3235,6 +3237,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            _owned_zero_copy: None,
         }
     }
 
@@ -5128,6 +5131,51 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     buffers().insert((start, resource), Entry::new(start, start + len));
+}
+
+/// Only an exact, unbound registration with no other registered overlap
+/// may adopt an explicitly owned section. No physical alias inference.
+fn owned_binding_candidate(map: &BTreeMap<(u64, usize), Entry>, key: (u64, usize), end: u64) -> bool {
+    key.1 != 0 && end > key.0
+        && map.get(&key).is_some_and(|entry| entry.end == end && entry.shadow.is_none())
+        && !map.iter().any(|(other, entry)| *other != key && other.0 < end && key.0 < entry.end)
+}
+
+/// Bind the explicit owner's allocation before the first host lookup.
+/// SAFETY: the caller must fulfill SelectiveZeroCopyBuffer::bind_registered's
+/// ownership, alias exclusion, and synchronization contract.
+pub(crate) unsafe fn bind_owned_zero_copy(resource: usize, owner: &Arc<crate::inplace::selective::SelectiveZeroCopyBuffer>) -> bool {
+    if crate::host::late() { return false; }
+    let start = owner.cpu_address() as u64;
+    let len = owner.size();
+    let Some(end) = start.checked_add(len) else { return false };
+    let key = (start, resource);
+    let mut map = buffers();
+    if !owned_binding_candidate(&map, key, end) || !owner.claim() { return false; }
+    let entry = map.get_mut(&key).expect("the exact entry was checked under the same lock");
+    crate::inplace::counted(false, len);
+    let mut shadow = Shadow::placed(owner.placed(), start, len, false);
+    shadow._owned_zero_copy = Some(owner.clone());
+    entry.attach(shadow);
+    true
+}
+
+#[cfg(test)]
+mod selective_zero_copy_tests {
+    use super::*;
+    #[test]
+    fn selective_zero_copy_requires_exact_unambiguous_registration() {
+        let mut map = BTreeMap::new();
+        let key = (0x10000, 1);
+        map.insert(key, Entry::new(0x10000, 0x20000));
+        assert!(owned_binding_candidate(&map, key, 0x20000));
+        assert!(!owned_binding_candidate(&map, key, 0x18000));
+        assert!(!owned_binding_candidate(&map, (0x10000, 2), 0x20000));
+        map.insert((0x20000, 2), Entry::new(0x20000, 0x30000));
+        assert!(owned_binding_candidate(&map, key, 0x20000));
+        map.insert((0x18000, 3), Entry::new(0x18000, 0x28000));
+        assert!(!owned_binding_candidate(&map, key, 0x20000));
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
