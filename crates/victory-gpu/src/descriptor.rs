@@ -2042,6 +2042,54 @@ mod tests {
         assert_ne!(old, new, "a new generation");
     }
 
+    /// Exercises the real recording path and native heap allocations.
+    /// The list is not submitted: no descriptor is used by in-flight work.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires VICTORY_NATIVE_TABLE_REUSE=1 and a D3D12 device"]
+    fn native_descriptor_table_reuse_real_tables() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        assert!(std::env::var_os("VICTORY_NATIVE_TABLE_REUSE").is_some_and(|v| v == "1"));
+        let host = crate::host::host().expect("D3D12 device");
+        let mut h: This = std::ptr::null();
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 8, flags: SHADER_VISIBLE, nodes: 0 };
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let base = heap(h).start;
+        assert!(heap(h).host().is_some_and(|native| native.count() >= 8));
+        let list = host.new_list().expect("host list");
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        state.set_table(false, 0, base);
+        // CBV metadata forces the fresh-table path even for a null record.
+        let plan = crate::draw::TablePlan::new(&[UsedResource {
+            kind: ResourceType::Cbv, root: RootType::Table, table_offset_dwords: 0,
+            lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 0,
+        }], &[]);
+        let first = state.tables(&list, &plan, false)[0].1;
+        assert_ne!(first, u32::MAX);
+        // SAFETY: this isolated fixture owns the heap, and no GPU reads it.
+        unsafe { (base as *mut [u32; 3]).write_unaligned([0, 71, 99]); }
+        assert_eq!(state.tables(&list, &plan, false)[0].1, first);
+        // Mirrored title slots are not shared across distinct addresses.
+        state.set_table(false, 0, base + 32);
+        let other = state.tables(&list, &plan, false)[0].1;
+        assert_ne!(other, first);
+        assert_ne!(other, u32::MAX);
+        state.set_table(false, 0, base);
+        // A tagged record with a different generation/index is not a null
+        // key, even when its view is unavailable. It must not hit first.
+        unsafe { (base as *mut [u32; 3]).write_unaligned([VIEW_TAG, u32::MAX, 0]); }
+        let changed = state.tables(&list, &plan, false)[0].1;
+        assert_ne!(changed, first);
+        assert_ne!(changed, u32::MAX);
+        unsafe { (base as *mut [u32; 3]).write_unaligned([0; 3]); }
+        assert_eq!(state.tables(&list, &plan, false)[0].1, first);
+        drop(state);
+        drop(list);
+        release(h);
+        eprintln!("native descriptor table reuse: real recording keys and dynamic slots verified");
+    }
+
     /// The title places its shader-visible heap in its own memory
     /// and checks that the heap starts there.
     #[test]

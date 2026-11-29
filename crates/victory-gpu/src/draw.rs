@@ -24,6 +24,8 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+mod table_cache;
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -423,9 +425,8 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
-    /// Tables made afresh in this list: (table, slot count, contents) → first
-    /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Tables made afresh in this recording, with optional exact keys.
+    fresh_tables: table_cache::FreshTables,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -3481,16 +3482,19 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words).
-            let key = {
-                let mut h = RecordHash::default();
-                for k in 0..n {
-                    let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
-                }
-                (table, n, h.0)
-            };
+            // Keep the original readiness and ownership paths. Exact keys
+            // may ignore a non-view's payload; only all-null tables wholly
+            // beyond the mirrored range can share across title addresses.
+            let identity = table_cache::enabled().then(|| (
+                std::ptr::from_ref(heap) as usize,
+                Interface::as_raw(&host.heap) as usize,
+            ));
+            let outside_mirror = identity.is_some() && heap.index(table).is_some_and(|first| first >= host.count());
+            let key = self.fresh_tables.key(identity, table, n, outside_mirror, |k| {
+                let at = table + u64::from(k) * 32;
+                // SAFETY: a descriptor slot in title memory, as before.
+                unsafe { (at as *const [u32; 3]).read_unaligned() }
+            });
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
