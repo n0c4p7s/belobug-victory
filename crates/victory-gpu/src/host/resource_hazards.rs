@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+pub(super) mod dependency_graph;
+
 const MAX_FILLS: usize = 16_384;
 
 pub(super) fn enabled() -> bool {

@@ -8737,7 +8737,17 @@ impl Batch {
         // opt-in does not expand the existing parallel-fill alias contract.
         let serial = self.fills.len() < FEW
             || (resource_hazards::enabled() && !resource_hazards::parallel_allowed(&self.fills));
-        if serial {
+        // Only batches that v2 would serialize can enter the bounded graph.
+        // Unknown operands, excessive depth/cost and unhelpful graphs keep
+        // the original serial path; the independent fast path is unchanged.
+        let graph = if serial && self.fills.len() >= FEW
+            && resource_hazards::enabled() && resource_hazards::dependency_graph::enabled()
+        {
+            resource_hazards::dependency_graph::Plan::build(&self.fills, PART)
+        } else { None };
+        if let Some(graph) = graph {
+            graph.execute(std::mem::take(&mut self.fills));
+        } else if serial {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
