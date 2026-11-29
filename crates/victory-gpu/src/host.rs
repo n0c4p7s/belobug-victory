@@ -3898,6 +3898,7 @@ pub(crate) mod indirects;
 mod panel;
 mod place;
 pub(crate) mod rec;
+pub(crate) mod refresh_dedup;
 mod send;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
@@ -7228,6 +7229,18 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
+            // Keep the exact-key set unchanged, even for a suppressed step.
+            // The preceding Refresh owns the same Arc and covers the range.
+            // No step, including a GPU write or a title write, is crossed.
+            if let Some(Step::Refresh(previous, from, n)) = deferred.copies.last()
+                && std::sync::Arc::ptr_eq(previous, shadow)
+                && refresh_dedup::contains(*from, *n, address, len)
+                && refresh_dedup::enabled() && !upcheck::on()
+            {
+                #[cfg(feature = "diagnostics")]
+                refresh_dedup::note_recorded(len);
+                return;
+            }
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
@@ -8399,6 +8412,18 @@ fn wide_textures() -> bool {
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
+        // A request already contained in the last pending envelope cannot
+        // change the batch, whether ahead covers it or index would merge it.
+        // This is a planning shortcut, never a claim of memory freshness.
+        if let Some((previous, from, to)) = self.refreshes.last()
+            && std::sync::Arc::ptr_eq(previous, shadow)
+            && refresh_dedup::contains_end(*from, *to, address, end)
+            && refresh_dedup::enabled()
+        {
+            #[cfg(feature = "diagnostics")]
+            refresh_dedup::note_pending(len);
+            return;
+        }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;

@@ -238,6 +238,7 @@ pub(crate) fn report() {
     rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.score()));
     let frame = crate::queue::presented();
     super::dirty_ranges::report(now, frame as u64);
+    crate::host::refresh_dedup::report(now, frame as u64);
     tracing::info!(target: "victory_memory::canonical_registry", schema = 1u64, elapsed_ms = now, frame,
         registered = canonical.registered, bound = canonical.bound, invalid_bindings = canonical.invalid,
         logical_bytes = canonical.logical_bytes, virtual_union_bytes = canonical.union_bytes,
