@@ -166,6 +166,18 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Idle backing lists, pooled recording words, and queued recordings.
+/// Counts and retained Vec capacity, not driver command allocator bytes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pool_accounting() -> (u64, u64, u64, u64) {
+    let backs = held(&BACKS).len() as u64;
+    let (words, bytes) = {
+        let words = held(&WORDS);
+        (words.len() as u64, words.iter().map(|v| (v.capacity() * std::mem::size_of::<u64>()) as u64).sum())
+    };
+    (backs, words, bytes, held(&READY).len() as u64)
+}
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.

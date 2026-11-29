@@ -24,8 +24,13 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+#[cfg(feature = "diagnostics")]
+pub(crate) mod access_profile;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
+    #[cfg(feature = "diagnostics")]
+    profile: access_profile::Profile,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -3177,6 +3182,8 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        #[cfg(feature = "diagnostics")]
+        self.profile.refresh(address.saturating_sub(self.start), len);
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -3190,7 +3197,11 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         Shadow {
+            #[cfg(feature = "diagnostics")]
+            profile: access_profile::Profile::new(id, len),
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
@@ -3211,10 +3222,7 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
-            id: {
-                static NEXT: AtomicU64 = AtomicU64::new(1);
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            },
+            id,
             card: None,
             window: false,
             changes_only: Default::default(),
@@ -3240,6 +3248,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        #[cfg(feature = "diagnostics")]
+        self.profile.writes(len);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4021,6 +4031,7 @@ impl Shadow {
             use crate::copystat::{C, add};
             add(C::Checked, (to - from) as u64);
             add(C::Unchanged, (to - from) as u64);
+            self.profile.clean_fast((to - from) as u64);
         }
         same
     }
@@ -4047,6 +4058,7 @@ impl Shadow {
                     use crate::copystat::{C, add};
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                    self.profile.checked((to - from) as u64, copied as u64);
                 }
                 return copied;
             }
@@ -4059,6 +4071,8 @@ impl Shadow {
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+        #[cfg(feature = "diagnostics")]
+        self.profile.fallback((to - from) as u64);
         to - from
     }
 
@@ -4222,6 +4236,8 @@ impl Shadow {
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
     fn note_landing(&self, from: usize, to: usize) {
+        #[cfg(feature = "diagnostics")]
+        self.profile.landed(to.saturating_sub(from) as u64);
         let first = self.start as usize / KERNEL_PAGE;
         let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
         let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
@@ -5212,6 +5228,15 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let result = lookup_inner(address, len, any);
+    #[cfg(feature = "diagnostics")]
+    if let Some(shadow) = &result {
+        shadow.profile.lookup(len);
+    }
+    result
+}
+
+fn lookup_inner(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -5421,6 +5446,62 @@ fn fine() -> bool {
 pub(crate) fn window_cover() -> u64 {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
+}
+
+/// Logical byte accounting for distinct loose shadow objects. A shadow can
+/// appear under multiple keys; count it once, and never count in-place
+/// views as copies. These are spans, not OS residency or physical aliases.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_accounting() -> WindowAccounting {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut out = WindowAccounting::default();
+    let mut seen = std::collections::HashSet::new();
+    let mut copy_spans = Vec::new();
+    for shadow in loose.values() {
+        if !seen.insert(Arc::as_ptr(shadow) as usize) {
+            out.alias_keys += 1;
+            continue;
+        }
+        out.objects += 1;
+        if shadow.in_place() {
+            out.in_place_bytes += shadow.len;
+            continue;
+        }
+        out.copy_bytes += shadow.len;
+        copy_spans.push((shadow.start, shadow.len));
+        if shadow.mapped {
+            out.mapped_local_bytes += shadow.len;
+        } else if shadow.card.is_some() {
+            out.paired_bytes += shadow.len;
+        } else {
+            out.shared_bytes += shadow.len;
+        }
+        if shadow.unsized_asks.load(Ordering::Relaxed) != 0 {
+            out.unsized_copy_bytes += shadow.len;
+        }
+        let from = shadow.asked[0].load(Ordering::Relaxed).max(shadow.start);
+        let to = shadow.asked[1].load(Ordering::Relaxed).min(shadow.start + shadow.len);
+        out.request_envelope_bytes += to.saturating_sub(from);
+    }
+    drop(loose);
+    copy_spans.sort_unstable();
+    out.copy_union_bytes = cover(copy_spans.into_iter());
+    out
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+pub(crate) struct WindowAccounting {
+    pub objects: u64,
+    pub alias_keys: u64,
+    pub copy_bytes: u64,
+    pub copy_union_bytes: u64,
+    pub shared_bytes: u64,
+    pub paired_bytes: u64,
+    pub mapped_local_bytes: u64,
+    pub in_place_bytes: u64,
+    pub unsized_copy_bytes: u64,
+    pub request_envelope_bytes: u64,
 }
 
 /// The bytes `windows` (start, bytes; in order of start) lie over, each
@@ -5661,6 +5742,15 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let result = exact_inner(address, len);
+    #[cfg(feature = "diagnostics")]
+    if let Some(shadow) = &result {
+        shadow.profile.lookup(len);
+    }
+    result
+}
+
+fn exact_inner(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
     const MANY: usize = 256;

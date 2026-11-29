@@ -1067,9 +1067,32 @@ extern "system" fn present(
     S_OK
 }
 
+/// Record each present independently of the averaged frame-rate line.
+/// These are CPU-side timestamps, not display scanout or GPU completion.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn telemetry_present(kind: &'static str, frame: u64, cpu_us: u64) {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TELEMETRY").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    static TITLE_LAST: AtomicU64 = AtomicU64::new(0);
+    static HOST_LAST: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1;
+    let previous = (if kind == "title" { &TITLE_LAST } else { &HOST_LAST }).swap(now, Ordering::Relaxed);
+    tracing::info!(target: "victory_telemetry::frame", kind, frame, elapsed_us = now - 1,
+        interval_us = if previous == 0 { 0 } else { now.saturating_sub(previous) },
+        host_present_cpu_us = cpu_us, queued = queued(),
+        os_tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+        "present_sample");
+}
+
 /// Diagnostics: the title's present is over.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
+    telemetry_present("title", presented(), 0);
     crate::timeline::presented();
     crate::faultbook::frame();
     crate::ab::presented(|switch, was, will| {
@@ -1110,7 +1133,11 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    let telemetry_started = std::time::Instant::now();
     let shown = host.present_planes(texture, state, overlay, what.frame);
+    #[cfg(feature = "diagnostics")]
+    telemetry_present("host", what.frame, telemetry_started.elapsed().as_micros() as u64);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]

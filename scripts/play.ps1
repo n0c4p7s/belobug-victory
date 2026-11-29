@@ -13,6 +13,7 @@ param(
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [ValidateSet('Standard', 'Deep', 'Off')][string]$Telemetry = 'Standard',
     [hashtable]$More = @{}
 )
 $settings = @{
@@ -29,6 +30,14 @@ if ($Safe) {
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($Telemetry -ne 'Off') {
+    $settings.VICTORY_LOG = if ($Telemetry -eq 'Deep') { 'debug' } else { 'info' }
+    $settings.VICTORY_TIMER_LOG = '1'
+    $settings.VICTORY_CARD_SPANS = '1'
+    $settings.VICTORY_MEMORY_CATEGORIES = '1'
+    $settings.VICTORY_MEMORY_MAP = if ($Telemetry -eq 'Deep') { '12' } else { '60' }
+    if ($Build -ne 'diag') { Write-Warning 'Internal frame/timeline diagnostics require a diagnostics build.' }
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
@@ -47,4 +56,8 @@ if ($discarded) {
 }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+try {
+    if ($Telemetry -eq 'Off') { & $victory run $Exe --execute }
+    else { & (Join-Path $PSScriptRoot 'telemetry.ps1') -Victory $victory -Exe $Exe -Mode $Telemetry }
+    exit $LASTEXITCODE
+} finally { Pop-Location }
