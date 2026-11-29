@@ -153,6 +153,9 @@ struct Row {
     landed: u64,
     envelope: u64,
     version: Option<Snapshot>,
+    registration_id: u64,
+    binding_generation: u64,
+    binding_current: bool,
 }
 
 impl Row {
@@ -172,6 +175,9 @@ impl Row {
             clean_fast: p.clean_fast.load(Relaxed), landed: p.landed.load(Relaxed),
             envelope: high.saturating_sub(low).min(s.len),
             version: p.version.as_ref().and_then(|v| v.snapshot()),
+            registration_id: s.registration.as_ref().map_or(0, |b| b.id()),
+            binding_generation: s.registration.as_ref().map_or(0, |b| b.generation()),
+            binding_current: s.registration.as_ref().is_some_and(|b| b.is_current()),
         })
     }
 
@@ -203,6 +209,7 @@ pub(crate) fn report() {
     let mut rows = Vec::with_capacity(LIMIT);
     let mut entries = 0u64;
     let mut sampled_entries = 0u64;
+    let mut canonical = super::canonical_registry::Census::default();
     {
         let mut visit = |s: &Shadow, class| {
             entries += 1;
@@ -213,7 +220,9 @@ pub(crate) fn report() {
         };
         {
             let map = buffers_read();
-            for e in map.values() {
+            for (&(start, _), e) in map.iter() {
+                let current = e.shadow.as_ref().map(|s| s.registration.as_ref().is_some_and(|b| e.registration.matches(b)));
+                canonical.add(start, e.end, current);
                 if let Some(s) = &e.shadow { visit(s, "registered"); }
             }
         }
@@ -228,6 +237,11 @@ pub(crate) fn report() {
     }
     rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.score()));
     let frame = crate::queue::presented();
+    tracing::info!(target: "victory_memory::canonical_registry", schema = 1u64, elapsed_ms = now, frame,
+        registered = canonical.registered, bound = canonical.bound, invalid_bindings = canonical.invalid,
+        logical_bytes = canonical.logical_bytes, virtual_union_bytes = canonical.union_bytes,
+        virtual_overlap_excess_bytes = canonical.logical_bytes.saturating_sub(canonical.union_bytes),
+        "canonical.registry.summary");
     tracing::info!(target: "victory_memory::shadow_profile", schema = 1u64, elapsed_ms = now, frame,
         registry_entries = entries, sampled_entries, reported = rows.len(),
         sampled_created_total = CREATED.load(Relaxed), sampled_retired_total = RETIRED.load(Relaxed),
@@ -242,7 +256,8 @@ pub(crate) fn report() {
             watch_checked_bytes_total = r.checked, watch_selected_bytes_total = r.chosen,
             fallback_bytes_total = r.fallback, clean_fast_bytes_total = r.clean_fast,
             landing_notified_bytes_total = r.landed, refresh_envelope_bytes = r.envelope,
-            "shadow.profile.object");
+            registration_id = r.registration_id, binding_generation = r.binding_generation,
+            binding_current = r.binding_current, "shadow.profile.object");
         if let Some(v) = r.version {
             tracing::info!(target: "victory_memory::shadow_version", schema = 1u64, elapsed_ms = now, frame,
                 shadow_id = r.id, class = r.class, backing = r.backing, span_bytes = r.span,

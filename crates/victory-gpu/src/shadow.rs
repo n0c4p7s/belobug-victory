@@ -28,9 +28,12 @@ use crate::watch::PAGE;
 pub(crate) mod access_profile;
 #[cfg(feature = "diagnostics")]
 mod version_profile;
+mod canonical_registry;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
+    // Registered resource identity; loose/exact/address-only copies are unknown.
+    registration: Option<canonical_registry::Binding>,
     #[cfg(feature = "diagnostics")]
     profile: access_profile::Profile,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -3202,6 +3205,7 @@ impl Shadow {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         Shadow {
+            registration: None,
             #[cfg(feature = "diagnostics")]
             profile: access_profile::Profile::new(id, len),
             landings: Mutex::default(),
@@ -5055,7 +5059,30 @@ mod land_tests {
 
 struct Entry {
     end: u64,
+    // Drop registration first, invalidating tokens before releasing the copy.
+    registration: canonical_registry::Registration,
     shadow: Option<Arc<Shadow>>,
+}
+
+impl Entry {
+    fn new(start: u64, end: u64) -> Self {
+        Self { end, shadow: None, registration: canonical_registry::Registration::new(start, end) }
+    }
+
+    fn attach(&mut self, mut shadow: Shadow) -> Arc<Shadow> {
+        debug_assert!(self.shadow.is_none());
+        shadow.registration = Some(self.registration.bind());
+        let shadow = Arc::new(shadow);
+        self.shadow = Some(shadow.clone());
+        shadow
+    }
+
+    fn detach(&mut self) -> Option<Arc<Shadow>> {
+        if self.shadow.is_some() {
+            self.registration.invalidate_binding();
+        }
+        self.shadow.take()
+    }
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -5130,13 +5157,7 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
+    buffers().insert((start, resource), Entry::new(start, start + len));
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -5177,7 +5198,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         let mut map = buffers();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
-                gone.extend(entry.shadow.take());
+                gone.extend(entry.detach());
             }
         }
     }
@@ -5294,12 +5315,10 @@ fn lookup_inner(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
+            return Some(entry.attach(Shadow::placed(placed, key.0, len, false)));
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
+            return Some(entry.attach(Shadow::placed(placed, key.0, len, false)));
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
@@ -5342,11 +5361,10 @@ fn lookup_inner(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
-        let shadow = Arc::new(shadow);
+        let shadow = entry.attach(shadow);
         if shadow.card.is_some() {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
-        entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
 }

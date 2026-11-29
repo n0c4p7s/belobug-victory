@@ -79,6 +79,30 @@ class Session:
             yield from self.lines(name)
 
 
+def canonical_audit(lines):
+    rows = []
+    malformed = 0
+    required = ('elapsed_ms', 'registered', 'bound', 'invalid_bindings',
+                'logical_bytes', 'virtual_union_bytes', 'virtual_overlap_excess_bytes')
+    for line in lines:
+        if 'canonical.registry.summary' not in line:
+            continue
+        r = fields(line)
+        if r.get('schema') != 1 or not all(type(r.get(k)) is int for k in required):
+            malformed += 1
+            continue
+        if not (0 <= r['invalid_bindings'] <= r['bound'] <= r['registered'] and
+                0 <= r['virtual_union_bytes'] <= r['logical_bytes'] and
+                r['virtual_overlap_excess_bytes'] == r['logical_bytes'] - r['virtual_union_bytes']):
+            malformed += 1
+            continue
+        rows.append(r)
+    return {'reports': len(rows), 'malformed': malformed,
+            'last': rows[-1] if rows else None,
+            'max_invalid_bindings': max((r['invalid_bindings'] for r in rows), default=None),
+            'limitations': 'Registered virtual spans only; no physical alias or freshness proof.'}
+
+
 def pso_audit(lines):
     active = {}
     finished = collections.defaultdict(list)
@@ -176,6 +200,7 @@ def main():
         try:
             meta, summary = session.obj('session.json'), session.obj('summary.json')
             pso = pso_audit(session.logs())
+            canonical = canonical_audit(session.logs())
         finally:
             session.close()
         diagnostic_args = [args.session, '--visual', args.visual, '--start', args.present_start]
@@ -190,10 +215,10 @@ def main():
         result = {'schema': 1, 'session': str(args.session), 'identity': {
             k: meta.get(k) for k in ('git_commit', 'git_dirty', 'binary_sha256', 'mode')},
             'settings': meta.get('settings', {}), 'capture': summary,
-            'pso': pso, 'audits': audits,
+            'pso': pso, 'audits': audits, 'canonical_registry': canonical,
             'coverage': {'pso': 'available' if pso['begin'] else 'no_records',
                          **{k: v['status'] for k, v in audits.items()},
-                         'canonical_resource_registry': 'not_implemented_at_base',
+                         'canonical_resource_registry': 'available' if canonical['reports'] else 'no_records',
                          'dirty_range_tracking': 'not_implemented_at_base',
                          'refresh_deduplication': 'not_implemented_at_base'},
             'limitations': ['Present window uses time after first host Present; version window uses shadow host elapsed_ms. PSO and shadow audit cover the full session.',
