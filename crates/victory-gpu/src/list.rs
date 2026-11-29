@@ -435,7 +435,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     part.waits,
                     Detached {
                         host: part.host,
-                        _uploads: Vec::new(),
+                        // Each part keeps the direct upload ranges alive until
+                        // its own retirement (including partial cancellation).
+                        _uploads: uploads.iter().filter_map(Upload::retain_owned).collect(),
                         _state: Default::default(),
                     },
                 )
@@ -2391,6 +2393,77 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// The first part must keep direct bytes even if a later part is
+    /// abandoned; an outstanding D3D12 fence prevents allocator reuse.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires isolated VICTORY_RELAY=2, VICTORY_BURY_LAG=0 and both selective zero-copy switches"]
+    fn selective_zero_copy_async_upload_survives_split_and_gpu_fence() {
+        use std::time::{Duration, Instant};
+        assert!(crate::host::late() && crate::host::relay_exact());
+        assert!(crate::upload::selective_enabled() && crate::upload::selective_async_enabled());
+        assert!(matches!(crate::inplace::selective::SelectiveZeroCopyBuffer::try_new(64 << 10),
+            Err(crate::inplace::selective::ZeroCopyRefusal::AsyncSubmission)));
+        assert_eq!(std::env::var("VICTORY_BURY_LAG").as_deref(), Ok("0"));
+        let host = crate::host::host().expect("D3D12 host required");
+        let mut list = boxed(0, std::ptr::null(), false);
+        let this: This = std::ptr::from_mut(list.as_mut()).cast_const().cast();
+        let p = allocate_upload(this, 64, 16);
+        assert!(!p.is_null());
+        let shadow = crate::shadow::find(p as u64, 64).unwrap();
+        assert!(shadow.owned_upload(), "direct backing not admitted");
+        // SAFETY: no GPU work has been submitted for this range.
+        unsafe { p.write_bytes(0x6d, 64) };
+        let (out, data) = host.shared_buffer(64).unwrap();
+        let first = list.host.take().unwrap();
+        // SAFETY: a live source/destination, open list, disjoint ranges.
+        unsafe { first.list.CopyBufferRegion(&out, 0, &shadow.buffer, shadow.offset(p as u64), 64) };
+        first.close();
+        list.earlier.push(Part { waits: Vec::new(), host: first });
+        list.gate.push(ValueWait { address: p as u64, comparison: 8, reference: 0, wide: false });
+        let next = host.new_list().unwrap();
+        next.close();
+        list.host = Some(next);
+        let this: This = std::ptr::from_mut(list.as_mut()).cast_const().cast();
+        let mut parts = detach_parts(&[this]);
+        assert_eq!(parts.len(), 2);
+        // Cancel the last, never submitted part. The first still names p.
+        drop(parts.pop().unwrap());
+        drop(list);
+        assert!(crate::upload::block(p as usize).is_some());
+        let (_, lists, order) = parts.pop().unwrap();
+        let gate = host.test_upload_gate();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let signal = gate.clone();
+        // Bounded escape if a future submission change accidentally waits
+        // for the GPU in execute_late; that is a test failure, not a hang.
+        let rescue = std::thread::spawn(move || {
+            let timed_out = wait.recv_timeout(Duration::from_secs(5)).is_err();
+            unsafe { signal.Signal(1).unwrap() };
+            timed_out
+        });
+        host.execute_late(lists, order);
+        let mut other = Upload::new(64).unwrap();
+        let distinct = other.start() != p;
+        let pending = unsafe { gate.GetCompletedValue() } == 0;
+        let _ = release.send(());
+        let timed_out = rescue.join().unwrap();
+        crate::host::settle_for_fence();
+        assert!(!timed_out && pending && distinct, "upload reuse or synchronous wait before fence");
+        // SAFETY: the GPU copy has completed, and the output stays mapped.
+        assert!(unsafe { std::slice::from_raw_parts(data, 64) }.iter().all(|&b| b == 0x6d));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::upload::block(p as usize).is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(crate::upload::block(p as usize).is_none(), "retirement did not release lease");
+        let mut again = Upload::new(64).unwrap();
+        assert_eq!(again.start(), p);
+        // SAFETY: this new CPU allocation has no in-flight GPU readers.
+        assert!(unsafe { std::slice::from_raw_parts(again.start(), 64) }.iter().all(|&b| b == 0));
+        eprintln!("selective zero-copy: split lease, outstanding D3D12 fence, GPU read and retirement verified");
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

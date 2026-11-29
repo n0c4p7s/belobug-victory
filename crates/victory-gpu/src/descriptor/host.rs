@@ -5589,7 +5589,18 @@ mod tests {
             // SAFETY: a live buffer.
             unsafe { made.GetDesc() }.Width
         };
-        for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
+        // A page-aligned CPU allocation need not start at its loose shadow's
+        // origin. In particular 4096 + 8 is exactly nine 456-byte elements.
+        // With raw twins, a structured view there legitimately uses the
+        // existing buffer. Choose an offset that is off both alignments,
+        // regardless of where the allocator put the page.
+        let structured_off = [8u64, 24].into_iter().find(|&off| {
+            let address = start + off;
+            let home = crate::shadow::find(address, 4 * 456).expect("structured backing");
+            let relative = home.offset(address);
+            !relative.is_multiple_of(16) && !relative.is_multiple_of(456)
+        }).expect("a structured test view off both alignments");
+        for (off, raw, len) in [(8, true, 128u64), (structured_off, false, 4 * 456)] {
             let v = view(start + off, raw);
             assert_eq!(width(&v), len.next_multiple_of(256));
             let (copy, address, bytes) = buffer_copy(&v).unwrap();

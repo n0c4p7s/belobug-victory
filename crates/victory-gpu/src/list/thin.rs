@@ -193,6 +193,9 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) struct Recording {
     kind: u32,
     inner: Mutex<Inner>,
+    // Owned ranges belong to the recording, not raw pointers in a word
+    // stream. An abandoned/untranslated recording releases them normally.
+    owned_uploads: Mutex<Vec<Upload>>,
     /// Translated to its end.
     done: AtomicBool,
     moved: Condvar,
@@ -219,6 +222,7 @@ impl Recording {
         Recording {
             kind,
             inner: Mutex::default(),
+            owned_uploads: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
@@ -237,9 +241,20 @@ impl Recording {
         }
     }
 
-    /// The list of ours it went to (null: it was never begun).
+    /// The list of ours it went to (null: it was never begun). Called by
+    /// the submission lane after translation completed, before detaching.
     pub(crate) fn back(&self) -> This {
-        held(&self.inner).back as This
+        let back = held(&self.inner).back as This;
+        if !back.is_null() {
+            let owned = held(&self.owned_uploads);
+            if !owned.is_empty() {
+                // SAFETY: translation has completed; the lane alone owns
+                // this back list until jobs_of detaches its uploads.
+                let uploads = unsafe { &(*back.cast::<List>()).uploads };
+                held(uploads).extend(owned.iter().filter_map(Upload::retain_owned));
+            }
+        }
+        back
     }
 
     /// Translates what there is.
@@ -580,7 +595,13 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     let start = block.start();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let place = unsafe { start.add(start.align_offset(align)) };
-    front.put(UPLOAD, &[Box::into_raw(Box::new(block)) as u64]);
+    if block.is_owned() {
+        // The recording is present and open (checked above). No raw Box
+        // token to leak if Front::leave discards its unhanded words.
+        held(&front.recording.as_ref().unwrap().owned_uploads).push(block);
+    } else {
+        front.put(UPLOAD, &[Box::into_raw(Box::new(block)) as u64]);
+    }
     place
 }
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
@@ -900,6 +921,45 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires isolated relay-2 thin translation and both selective zero-copy switches"]
+    fn selective_zero_copy_async_thin_recording_retains_upload() {
+        assert!(on() && crate::host::relay_exact());
+        assert!(crate::upload::selective_enabled() && crate::upload::selective_async_enabled());
+        let mut list = super::boxed(0, std::ptr::null(), true);
+        list.thin.begin(0, std::ptr::null());
+        let this: This = std::ptr::from_mut(list.as_mut()).cast_const().cast();
+        let abandoned = allocate_upload(this, 64, 16);
+        assert!(!abandoned.is_null());
+        assert!(crate::shadow::find(abandoned as u64, 64).unwrap().owned_upload());
+        // Not enough words to hand over: no raw token left behind.
+        list.thin.begin(0, std::ptr::null());
+        assert!(crate::upload::block(abandoned as usize).is_none());
+        let this: This = std::ptr::from_mut(list.as_mut()).cast_const().cast();
+        let p = allocate_upload(this, 64, 16);
+        assert!(!p.is_null());
+        let recordings = submitted(&[this]);
+        let recording = &recordings[0];
+        recording.wait();
+        let back = recording.back();
+        assert!(!back.is_null());
+        let (detached, order) = super::detach(&[back]);
+        assert_eq!(order, [0]);
+        // The title may reset immediately after the lane has detached.
+        list.thin.begin(0, std::ptr::null());
+        drop(recordings);
+        drop(list);
+        assert!(crate::upload::block(p as usize).is_some());
+        // Never sent: discarding the detached job can safely release it.
+        drop(detached);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::upload::block(p as usize).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(crate::upload::block(p as usize).is_none());
+        eprintln!("selective zero-copy: thin abandonment and detached lease verified");
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.

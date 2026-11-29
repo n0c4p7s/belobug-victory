@@ -5178,7 +5178,7 @@ fn attach_owned(entry: &mut Entry, owner: &Arc<crate::inplace::selective::Select
 /// rather than replacing existing shadows or invalidating cached objects.
 /// Called with the address directory held, without the upload arena lock.
 pub(crate) fn register_owned_upload(owner: &Arc<crate::inplace::selective::SelectiveZeroCopyBuffer>) -> bool {
-    if !owner.is_upload_arena() || crate::host::late() { return false; }
+    if !owner.is_upload_arena() || !crate::inplace::selective::upload_mode_allowed() { return false; }
     let start = owner.cpu_address() as u64;
     let len = owner.size();
     let Some(end) = start.checked_add(len) else { return false };

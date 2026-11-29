@@ -42,7 +42,19 @@ pub(crate) struct Upload(Kind);
 enum Kind {
     /// Address, bytes.
     Low(usize, usize),
+    // The last recording/submission lease returns these blocks. The arena
+    // itself stays mapped for the process lifetime, as before.
+    Owned(Arc<OwnedUpload>),
     Heap(Vec<u8>),
+}
+
+struct OwnedUpload {
+    at: usize,
+    len: usize,
+}
+
+impl Drop for OwnedUpload {
+    fn drop(&mut self) { give_back(self.at, self.len); }
 }
 
 fn low() -> bool {
@@ -50,11 +62,18 @@ fn low() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_LOW").is_none_or(|v| v != "0"))
 }
 
-/// Experimental synchronous, CPU-written/GPU-read upload producer only.
+/// Experimental CPU-written/GPU-read upload producer only.
 /// Off by default. In particular, this does not turn the relay off.
 pub(crate) fn selective_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SELECTIVE_ZERO_COPY_UPLOAD").is_some_and(|v| v == "1"))
+}
+
+/// Additional opt-in for controlled relay-2 workloads. No implicit changes
+/// to the submission mode, and no opt-in for arbitrary owned buffers.
+pub(crate) fn selective_async_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SELECTIVE_ZERO_COPY_ASYNC").is_some_and(|v| v == "1"))
 }
 
 /// The first place of `n` free blocks side by side.
@@ -113,7 +132,12 @@ fn take(arenas: &mut [Arena], len: usize, n: usize) -> Option<Upload> {
     let at = arena.at + first * BLOCK;
     // SAFETY: the blocks are the arena's and nobody else's now.
     unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
-    Some(Upload(Kind::Low(at, len)))
+    let kind = if arena._owner.is_some() {
+        Kind::Owned(Arc::new(OwnedUpload { at, len }))
+    } else {
+        Kind::Low(at, len)
+    };
+    Some(Upload(kind))
 }
 
 fn new_arena(blocks: usize) -> Option<Arena> {
@@ -177,19 +201,36 @@ impl Upload {
     pub(crate) fn start(&mut self) -> *mut u8 {
         match &mut self.0 {
             Kind::Low(at, _) => *at as *mut u8,
+            Kind::Owned(lease) => lease.at as *mut u8,
             Kind::Heap(block) => block.as_mut_ptr(),
         }
     }
+
+    /// Another lifetime-only reference to a shared upload range. Ordinary
+    /// copied uploads retain their existing, single-owner path. The caller
+    /// must not write through a retained reference while work may read it.
+    pub(crate) fn retain_owned(&self) -> Option<Self> {
+        match &self.0 {
+            Kind::Owned(lease) => Some(Upload(Kind::Owned(lease.clone()))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_owned(&self) -> bool { matches!(&self.0, Kind::Owned(_)) }
 }
 
 impl Drop for Upload {
     fn drop(&mut self) {
-        let Kind::Low(at, len) = self.0 else { return };
-        let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
-            let first = (at - arena.at) / BLOCK;
-            arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
-        }
+        if let Kind::Low(at, len) = &self.0 { give_back(*at, *len); }
+        // Kind::Owned returns its range only when the last Arc drops.
+    }
+}
+
+fn give_back(at: usize, len: usize) {
+    let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
+        let first = (at - arena.at) / BLOCK;
+        arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
     }
 }
 

@@ -18,6 +18,17 @@ fn valid_upload_range(start: u64, size: u64) -> bool {
     size == UPLOAD_ARENA && start >= UPLOAD_LOW && start.is_multiple_of(UPLOAD_ARENA)
         && start.checked_add(size).is_some_and(|end| end <= UPLOAD_HIGH)
 }
+/// The generic public binding remains synchronous. Only the specific
+/// upload producer has leases carried through relay retirement.
+pub(crate) fn upload_mode_allowed() -> bool {
+    !crate::host::late() || upload_async_allowed(crate::upload::selective_async_enabled(),
+        crate::host::late_free_present(), crate::host::relay_exact(), crate::queue::cuts())
+}
+
+fn upload_async_allowed(opt_in: bool, late_present: bool, relay_two: bool, cuts: bool) -> bool {
+    opt_in && late_present && relay_two && cuts
+}
+
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static CREATED: AtomicU64 = AtomicU64::new(0);
@@ -107,7 +118,8 @@ impl SelectiveZeroCopyBuffer {
     fn try_new_kind(size: u64, upload_arena: bool) -> Result<Arc<Self>, ZeroCopyRefusal> {
         ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         if !valid_size(size) || (upload_arena && size != UPLOAD_ARENA) { return Err(ZeroCopyRefusal::Size); }
-        if crate::host::late() { return Err(ZeroCopyRefusal::AsyncSubmission); }
+        let allowed = if upload_arena { upload_mode_allowed() } else { !crate::host::late() };
+        if !allowed { return Err(ZeroCopyRefusal::AsyncSubmission); }
         let host = crate::host::host().ok_or(ZeroCopyRefusal::NoHost)?;
         let buffer = Self::new_on(&host.device, size, upload_arena)?;
         CREATED.fetch_add(1, Ordering::Relaxed);
@@ -222,7 +234,7 @@ impl SelectiveZeroCopyBuffer {
     /// checks cached directory entries and creates the canonical binding
     /// under the registry lock. The producer keeps the mapping forever.
     pub(crate) fn admit_upload_arena(self: &Arc<Self>) -> bool {
-        let bound = self.upload_arena && !crate::host::late()
+        let bound = self.upload_arena && upload_mode_allowed()
             && crate::memory::admit_upload_arena(self);
         note_binding(bound);
         bound
@@ -284,6 +296,14 @@ mod tests {
         assert!(valid_size(MAX_BUFFER));
         for size in [0, 1, K64 as u64 - 1, MAX_BUFFER + K64 as u64, u64::MAX] {
             assert!(!valid_size(size));
+        }
+    }
+
+    #[test]
+    fn selective_zero_copy_async_requires_all_mode_conditions() {
+        for bits in 0u32..16 {
+            assert_eq!(upload_async_allowed(bits & 1 != 0, bits & 2 != 0,
+                bits & 4 != 0, bits & 8 != 0), bits == 15);
         }
     }
 

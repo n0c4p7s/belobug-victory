@@ -2647,7 +2647,7 @@ pub(crate) fn relay() -> bool {
 /// that memory have landed, not for everything in the air; and at
 /// [`late_most`] lists in the air it waits until there are fewer. At `1`
 /// both wait for everything.
-fn relay_exact() -> bool {
+pub(crate) fn relay_exact() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     // Stage 2 unless `VICTORY_RELAY=1` asks for the first one (the default
     // since the walls of the first room were found drawn in every run with
@@ -5372,6 +5372,17 @@ impl Host {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
         let _ = self.submit(runs, &[], false);
+    }
+
+    /// A test-only fence gate, enqueued before a controlled async copy.
+    #[cfg(test)]
+    pub(crate) fn test_upload_gate(&self) -> ID3D12Fence {
+        // SAFETY: the test owns the gate and will signal it from the CPU.
+        unsafe {
+            let gate: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            self.queue.Wait(&gate, 1).unwrap();
+            gate
+        }
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
