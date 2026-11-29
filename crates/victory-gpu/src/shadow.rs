@@ -1633,6 +1633,116 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     wide(jobs);
 }
 
+/// A bounded forward DAG of leaf CPU jobs. Only ready jobs are queued;
+/// workers never wait for their predecessors. The caller participates and
+/// joins the entire DAG, including jobs published by other workers.
+struct DagWork {
+    successors: Vec<Vec<usize>>,
+    work: Box<dyn Fn(usize) + Send + Sync>,
+    state: Mutex<DagState>,
+    progress: std::sync::Condvar,
+}
+
+struct DagState {
+    pending: Vec<usize>,
+    remaining: usize,
+    failure: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl DagWork {
+    fn enqueue(self: &Arc<Self>, ready: &[usize]) {
+        if ready.is_empty() { return; }
+        let pool = workers();
+        {
+            let mut queue = pool.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            for &i in ready {
+                let dag = self.clone();
+                pool.there.fetch_add(1, Ordering::AcqRel);
+                queue.push_back(Box::new(move || dag.run(i)));
+            }
+        }
+        if ready.len() == 1 { pool.more.notify_one(); } else { pool.more.notify_all(); }
+    }
+
+    fn run(self: Arc<Self>, i: usize) {
+        let run = self.state.lock().unwrap_or_else(|e| e.into_inner()).failure.is_none();
+        // Unlike the ordinary wide path, a failed leaf must not strand the
+        // DAG. Drain its dependency bookkeeping, skip not-yet-started work,
+        // and propagate the panic to the joining caller after all jobs end.
+        let failure = if run {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.work)(i))).err()
+        } else { None };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.failure.is_none() { state.failure = failure; }
+        let mut ready = Vec::new();
+        for &next in &self.successors[i] {
+            state.pending[next] -= 1;
+            if state.pending[next] == 0 { ready.push(next); }
+        }
+        state.remaining -= 1;
+        // All predecessor writes happen before the last decrement under
+        // state, then publication under the queue lock. A consumer obtains
+        // both locks before doing its work. Never hold either during a copy.
+        self.enqueue(&ready);
+        self.progress.notify_all();
+    }
+}
+
+/// Execute a validated forward DAG using the existing wide pool. The only
+/// waiting participant of this DAG is its joining caller; every queued
+/// job is ready. Successor and root ordering is supplied by the planner.
+/// Work must be a leaf (no nested waits on its own DAG).
+pub(crate) fn wide_dag(
+    successors: Vec<Vec<usize>>,
+    roots: Vec<usize>,
+    pending: Vec<usize>,
+    work: impl Fn(usize) + Send + Sync + 'static,
+) {
+    let n = successors.len();
+    if n == 0 { return; }
+    // Verify the graph before publishing jobs; malformed input cannot
+    // leave the completion counter waiting on an unreachable node.
+    assert_eq!(pending.len(), n);
+    let mut expected = vec![0usize; n];
+    for (i, edges) in successors.iter().enumerate() {
+        for &j in edges {
+            assert!(i < j && j < n);
+            expected[j] += 1;
+        }
+    }
+    assert_eq!(pending, expected);
+    let mut all_roots = roots.clone();
+    all_roots.sort_unstable();
+    assert_eq!(all_roots, (0..n).filter(|&i| pending[i] == 0).collect::<Vec<_>>());
+    let pool = workers();
+    let _wide = crate::timeline::span("work spread over ready DAG nodes");
+    let dag = Arc::new(DagWork {
+        successors,
+        work: Box::new(work),
+        state: Mutex::new(DagState { pending, remaining: n, failure: None }),
+        progress: std::sync::Condvar::new(),
+    });
+    dag.enqueue(&roots);
+    let mut state = dag.state.lock().unwrap_or_else(|e| e.into_inner());
+    while state.remaining != 0 {
+        // Same lock order as completion (DAG state -> global queue).
+        // Drop both before executing a job, even one from another batch.
+        let job = pool.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        if let Some(job) = job {
+            drop(state);
+            pool.there.fetch_sub(1, Ordering::AcqRel);
+            job();
+            state = dag.state.lock().unwrap_or_else(|e| e.into_inner());
+        } else {
+            // Completion and publication hold state, so no wake is lost.
+            state = dag.progress.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    let failure = state.failure.take();
+    drop(state);
+    if let Some(failure) = failure { std::panic::resume_unwind(failure); }
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
