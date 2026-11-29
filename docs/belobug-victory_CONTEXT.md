@@ -60,3 +60,10 @@ Aprire il progetto Belobug GTAVI, chiedere di leggere `docs/belobug-victory_CONT
 - Identità per Shadow già univoca nella sessione (non identità fisica/generazione dell'allocazione sottostante). Event epoch per notifiche GPU/fallback/landing, massimo stamp journal osservato, selected version per esiti di selezione non nulli. Nessun read del contenuto o modifica al refresh, alle fence o ai registri.
 - Modello volutamente incompleto: prima del watch propone un candidato solo per intervallo identico alla precedente osservazione pulita e senza invalidazioni osservate; confronto dopo l'algoritmo originale. Se sono selezionati byte, è un falso candidato rispetto all'algoritmo attuale. Concorrenza rilevata esclusa dalla classificazione; lock diagnostico per oggetto solo try_lock, mai durante watch/copie. Campionamento e report limitati come shadow profiler; fast path nothing_new e fallback esclusi dai check classificati. Nessun candidato autorizza uno skip, neppure con zero falsi candidati.
 - Nuovo analizzatore `scripts/resource-version-audit.py` con delta per Shadow ID. Prima build/test Windows e benchmark con profiler attivo; successivamente A/B flag off/on per overhead, poi canonical registry e invalidazione alias/generazioni con test sintetici. Validazione runtime non ancora eseguita.
+
+## Politica permanente di versionamento
+- Ogni implementazione deve essere salvata in un commit separato e pubblicata su GitHub, anche in caso di regressioni prestazionali, documentandone lo stato reale.
+- Nessun ripristino automatico senza esplicita richiesta dell'utente. Preferire git revert e preservare la cronologia.
+- Ogni push deve aggiornare questo documento con implementazioni, benchmark, verifiche, regressioni, problemi aperti e prossimi obiettivi.
+- Connettore GitHub esclusivamente READ ONLY.
+- Comandi PowerShell completi, su una singola riga, pronti da copiare e incollare.
