@@ -4332,6 +4332,9 @@ mod tests {
     /// copied.
     #[test]
     fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
+        if !crate::watch::journal_test_in_child("watch::tests::the_rest_of_the_one_asking_has_a_number_of_its_own") {
+            return;
+        }
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -5678,6 +5681,36 @@ mod many_askers_tests {
     }
 }
 
+/// Test-only isolation for tests that own the process-global standing asking.
+/// Host::submit serializes real submissions, but libtest can run several
+/// synthetic submissions beside each other, without that submission lock.
+/// Preserve every worker and assertion in the test; isolate only the process.
+/// The child must both run the named test and exit successfully.
+#[cfg(test)]
+pub(crate) fn journal_test_in_child(name: &str) -> bool {
+    const CHILD: &str = "VICTORY_TEST_JOURNAL_CHILD";
+    let marker = format!("journal-test-child:{name}");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        eprintln!("{marker}");
+        return true;
+    }
+    let exe = std::env::current_exe().expect("locate the GPU test executable");
+    let output = std::process::Command::new(exe)
+        .args([name, "--exact", "--include-ignored", "--test-threads=1", "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .expect("start isolated journal test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Preserve diagnostics and ignored performance tests' output as well.
+    print!("{stdout}");
+    eprint!("{stderr}");
+    assert!(output.status.success(), "isolated journal test {name} failed: {}", output.status);
+    assert!(stderr.lines().any(|line| line == marker.as_str()),
+        "isolated journal test {name} did not execute (check the exact filter)");
+    false
+}
+
 /// Renderer port #7 ([`port_journal`]): the journal's notes in parts.
 #[cfg(test)]
 mod port7_tests {
@@ -5830,6 +5863,9 @@ mod port7_tests {
     /// before asking is told of that write.
     #[test]
     fn no_write_is_lost_with_port_7() {
+        if !crate::watch::journal_test_in_child("watch::port7_tests::no_write_is_lost_with_port_7") {
+            return;
+        }
         askers_and_a_submission(1);
         askers_and_a_submission(2);
     }
