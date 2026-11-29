@@ -1,6 +1,7 @@
 //! Observation-only shadow access profiling. No resource contents, locks in
 //! the hot-path counters, allocation policy, or synchronization decisions.
 use super::{Shadow, buffers_read, EXACT, LOOSE};
+use super::version_profile::{self, Event, Probe, Snapshot, VersionProfile};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -38,6 +39,7 @@ pub(super) struct Profile {
     landed: AtomicU64,
     low: AtomicU64,
     high: AtomicU64,
+    version: Option<Box<VersionProfile>>,
 }
 
 impl Profile {
@@ -53,6 +55,25 @@ impl Profile {
             refresh_bytes: 0.into(), write_bytes: 0.into(), checked: 0.into(),
             chosen: 0.into(), fallback: 0.into(), clean_fast: 0.into(),
             landed: 0.into(), low: u64::MAX.into(), high: 0.into(),
+            version: (active && version_profile::on()).then(|| Box::new(VersionProfile::new())),
+        }
+    }
+
+    #[inline]
+    pub(super) fn version_event(&self, event: Event) {
+        if let Some(v) = &self.version { v.event(event); }
+    }
+
+    #[inline]
+    pub(super) fn begin_version(&self, from: usize, to: usize) -> Option<Probe<'_>> {
+        self.version.as_ref()?.begin(from, to)
+    }
+
+    #[inline]
+    pub(super) fn finish_version(&self, probe: Option<Probe<'_>>, written: &[(usize, u64)], selected: usize) {
+        if let (Some(v), Some(probe)) = (&self.version, probe) {
+            let stamp = written.iter().map(|&(_, stamp)| stamp).max().unwrap_or(0);
+            v.finish(probe, stamp, selected);
         }
     }
 
@@ -78,6 +99,7 @@ impl Profile {
     #[inline]
     pub(super) fn writes(&self, len: u64) {
         if self.active { self.write_bytes.fetch_add(len, Relaxed); }
+        if len != 0 { self.version_event(Event::Declare); }
     }
 
     #[inline]
@@ -91,6 +113,7 @@ impl Profile {
     #[inline]
     pub(super) fn fallback(&self, bytes: u64) {
         if self.active { self.fallback.fetch_add(bytes, Relaxed); }
+        if bytes != 0 { self.version_event(Event::Fallback); }
     }
 
     #[inline]
@@ -101,6 +124,7 @@ impl Profile {
     #[inline]
     pub(super) fn landed(&self, bytes: u64) {
         if self.active { self.landed.fetch_add(bytes, Relaxed); }
+        if bytes != 0 { self.version_event(Event::Land); }
     }
 }
 
@@ -128,6 +152,7 @@ struct Row {
     clean_fast: u64,
     landed: u64,
     envelope: u64,
+    version: Option<Snapshot>,
 }
 
 impl Row {
@@ -146,6 +171,7 @@ impl Row {
             chosen: p.chosen.load(Relaxed), fallback: p.fallback.load(Relaxed),
             clean_fast: p.clean_fast.load(Relaxed), landed: p.landed.load(Relaxed),
             envelope: high.saturating_sub(low).min(s.len),
+            version: p.version.as_ref().and_then(|v| v.snapshot()),
         })
     }
 
@@ -217,6 +243,19 @@ pub(crate) fn report() {
             fallback_bytes_total = r.fallback, clean_fast_bytes_total = r.clean_fast,
             landing_notified_bytes_total = r.landed, refresh_envelope_bytes = r.envelope,
             "shadow.profile.object");
+        if let Some(v) = r.version {
+            tracing::info!(target: "victory_memory::shadow_version", schema = 1u64, elapsed_ms = now, frame,
+                shadow_id = r.id, class = r.class, backing = r.backing, span_bytes = r.span,
+                event_epoch = v.epoch, gpu_declare_total = v.events[0], gpu_submit_total = v.events[1],
+                gpu_retire_notice_total = v.events[2], landing_total = v.events[3], fallback_total = v.events[4],
+                journal_stamp_max = v.journal_max, selected_version = v.selected_version,
+                observed_checks_total = v.checks, observed_checked_bytes_total = v.checked_bytes,
+                observed_selected_bytes_total = v.selected_bytes, unstable_checks_total = v.unstable,
+                missed_probe_stages_total = v.missed, candidates_total = v.candidates,
+                candidate_bytes_total = v.candidate_bytes, false_candidates_total = v.false_candidates,
+                false_candidate_bytes_total = v.false_candidate_bytes, false_selected_bytes_total = v.false_selected_bytes,
+                candidate_stamp_changed_total = v.stamp_changed, "shadow.version.object");
+        }
     }
 }
 

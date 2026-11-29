@@ -26,6 +26,8 @@ use crate::watch::PAGE;
 
 #[cfg(feature = "diagnostics")]
 pub(crate) mod access_profile;
+#[cfg(feature = "diagnostics")]
+mod version_profile;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -3275,6 +3277,8 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        if len != 0 { self.profile.version_event(version_profile::Event::Submit); }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // With the copy-back on its own thread: counted for this submission
@@ -3597,6 +3601,8 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        if !ranges.is_empty() { self.profile.version_event(version_profile::Event::Retire); }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if relay() {
             let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
@@ -4046,6 +4052,8 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let version_probe = self.profile.begin_version(from, to);
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
@@ -4059,6 +4067,7 @@ impl Shadow {
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                     self.profile.checked((to - from) as u64, copied as u64);
+                    self.profile.finish_version(version_probe, &written, copied);
                 }
                 return copied;
             }
