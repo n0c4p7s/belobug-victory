@@ -130,6 +130,8 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
+    // Distinguishes allocator lifetimes even if a title heap address is reused.
+    retirement_id: u64,
     cpu: usize,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
@@ -1731,10 +1733,17 @@ impl HostHeap {
             })
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
+        static NEXT_RETIREMENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let retirement_id = NEXT_RETIREMENT_ID.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |id| id.checked_add(1),
+        ).expect("descriptor heap retirement identity exhausted");
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
+            retirement_id,
             cpu,
             step,
             count,
@@ -1863,6 +1872,16 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 impl HostHeap {
+    pub(crate) fn retirement_id(&self) -> u64 {
+        self.retirement_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dynamic_slot_taken(&self, index: u32) -> Option<bool> {
+        let offset = index.checked_sub(self.count)? as usize;
+        self.next.lock().unwrap_or_else(|e| e.into_inner()).is_taken(offset)
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {

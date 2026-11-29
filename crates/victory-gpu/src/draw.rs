@@ -430,9 +430,9 @@ pub(crate) struct State {
     root_table_bindings: root_table_bindings::RootTableBindings,
     /// Tables made afresh in this recording, with optional exact keys.
     fresh_tables: table_cache::FreshTables,
-    /// The dynamic slots the list holds: title heap, first, count; given
-    /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    /// Slots owned by this recording: title heap, allocator lifetime, first,
+    /// count. Cut recordings transfer this vector into a shared lease.
+    dynamic: Vec<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -447,15 +447,39 @@ pub(crate) struct State {
     recording: u64,
 }
 
+/// One ownership token for all dynamic ranges in a cut recording. Each
+/// detached part retains it until that part is completed or abandoned.
+/// No allocation or reference counting is added to the normal draw path.
+pub(crate) struct DynamicTableLease(Vec<(usize, u64, u32, u32)>);
+
+impl Drop for DynamicTableLease {
+    fn drop(&mut self) {
+        for &(heap, id, first, n) in &self.0 {
+            crate::descriptor::release_dynamic(heap, id, first, n);
+        }
+    }
+}
+
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for &(heap, id, first, n) in &self.dynamic {
+            crate::descriptor::release_dynamic(heap, id, first, n);
         }
     }
 }
 
 impl State {
+    pub(crate) fn remember_dynamic(&mut self, heap: usize, host: &crate::descriptor::host::HostHeap, first: u32, n: u32) {
+        self.dynamic.push((heap, host.retirement_id(), first, n));
+    }
+
+    pub(crate) fn share_dynamic(&mut self) -> Option<std::sync::Arc<DynamicTableLease>> {
+        if self.dynamic.is_empty() {
+            return None;
+        }
+        Some(std::sync::Arc::new(DynamicTableLease(std::mem::take(&mut self.dynamic))))
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -472,8 +496,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for (heap, id, first, n) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, id, first, n);
         }
         self.fresh_tables.clear();
         self.recording = 0;
@@ -1863,12 +1887,14 @@ impl State {
             }
             Some(s)
         };
+        #[cfg(feature = "diagnostics")]
+        let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, self.pipeline);
+                crate::host::wide_write(a, len, pipeline);
                 s.gpu_writes(list, a, len);
             }
         };
@@ -1908,7 +1934,7 @@ impl State {
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.remember_dynamic(key.0, host, index, 1);
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -1992,7 +2018,7 @@ impl State {
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.remember_dynamic(key.0, host, index, 1);
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -3570,8 +3596,7 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            self.remember_dynamic(std::ptr::from_ref(heap) as usize, host, first, n);
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());

@@ -161,8 +161,8 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
-/// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
-/// keeps them: its state goes with its last part.
+/// slots back ([`crate::draw::State::tables_done`]). Cut recordings are
+/// handled by the shared lease of their detached parts instead.
 #[cfg(windows)]
 pub(crate) fn tables_done(lists: &[This]) {
     for &this in lists {
@@ -196,6 +196,8 @@ pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
     _state: crate::draw::State,
+    // All parts of a cut recording keep the same dynamic table ranges.
+    table_lease: Option<std::sync::Arc<crate::draw::DynamicTableLease>>,
 }
 
 #[cfg(windows)]
@@ -209,6 +211,9 @@ impl Detached {
     /// allocator delay: preventing dynamic slot exhaustion at ~10k draws/frame.
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
+        // A completed part is no longer an owner; another part can still
+        // be queued or in flight. Dropping an abandoned part is equivalent.
+        drop(self.table_lease.take());
     }
 }
 
@@ -283,9 +288,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, _state, table_lease }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
+        drop(table_lease);
         drop(_uploads);
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
@@ -383,9 +389,8 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// and leaves each list a new, closed host list for its next reset, as
 /// [`detach`] does. What comes back is in the order the queue runs it: a
 /// new entry starts at every part that has waits; host lists without
-/// waits join the entry before them. The list's upload memory and draw
-/// state (its dynamic descriptor slots) go with its last part, which runs
-/// last.
+/// waits join the entry before them. Draw state goes with the last part;
+/// every part retains the dynamic table lease and owned direct uploads.
 /// shortcut: a list the submission names a second time runs again only if
 /// it has one part and that part is in the entry being filled; otherwise
 /// the second naming is dropped (logged once).
@@ -426,8 +431,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
         let single = earlier.is_empty() && gate.is_empty();
+        // Every part can reference tables made anywhere in this recording.
+        // The last part is not necessarily the last one to be destroyed.
+        let table_lease = if earlier.is_empty() { None } else { state.share_dynamic() };
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
             .map(|part| {
@@ -439,6 +447,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                         // its own retirement (including partial cancellation).
                         _uploads: uploads.iter().filter_map(Upload::retain_owned).collect(),
                         _state: Default::default(),
+                        table_lease: table_lease.clone(),
                     },
                 )
             })
@@ -449,6 +458,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 host,
                 _uploads: uploads,
                 _state: state,
+                table_lease,
             },
         ));
         let mut last = None;
@@ -511,6 +521,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 host,
                 _uploads: uploads,
                 _state: state,
+                table_lease: None,
             },
         ));
     }
@@ -2393,6 +2404,79 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Real heap and real detached parts. Exercise both cancellation orders,
+    /// then hold a submitted part behind an actual D3D12 fence.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires isolated VICTORY_RELAY=2, VICTORY_BURY_LAG=0 and a D3D12 device"]
+    fn descriptor_retirement_split_lease() {
+        use std::time::Duration;
+        assert!(crate::host::late() && crate::host::relay_exact());
+        assert_eq!(std::env::var("VICTORY_BURY_LAG").as_deref(), Ok("0"));
+        let host = crate::host::host().expect("D3D12 host required");
+        let h = crate::descriptor::retirement_test_heap();
+        let native = crate::descriptor::heap(h).host().expect("native heap");
+        let id = native.retirement_id();
+        let (src, input) = host.upload_buffer(64).unwrap();
+        let (dst, output) = host.shared_buffer(64).unwrap();
+        unsafe { input.write_bytes(0x5a, 64) };
+        let make_parts = || {
+            let mut list = boxed(0, std::ptr::null(), false);
+            let index = native.dynamic(1).expect("dynamic slot");
+            list.state.get_mut().unwrap().remember_dynamic(h as usize, native, index, 1);
+            native.make_null(index);
+            let first = list.host.take().unwrap();
+            // Keep a real GPU command in the earlier part. The copy does
+            // not consume the descriptor: this tests retirement, not shader output.
+            unsafe { first.list.CopyBufferRegion(&dst, 0, &src, 0, 64) };
+            first.close();
+            list.earlier.push(Part { waits: Vec::new(), host: first });
+            list.gate.push(ValueWait { address: input as u64, comparison: 8, reference: 0, wide: false });
+            let next = host.new_list().unwrap();
+            next.close();
+            list.host = Some(next);
+            let this: This = std::ptr::from_mut(list.as_mut()).cast_const().cast();
+            let parts = detach_parts(&[this]);
+            assert_eq!(parts.len(), 2);
+            (index, parts)
+        };
+        // Wrong allocator identity must not free a live range.
+        let (index, mut parts) = make_parts();
+        crate::descriptor::release_dynamic(h as usize, id ^ 1, index, 1);
+        assert_eq!(native.dynamic_slot_taken(index), Some(true));
+        let (_, mut last, _) = parts.pop().unwrap();
+        drop(parts); // abandon the earlier part
+        assert_eq!(native.dynamic_slot_taken(index), Some(true));
+        last[0].release_tables();
+        assert_eq!(native.dynamic_slot_taken(index), Some(false));
+        last[0].release_tables(); // repeated completion must be harmless
+        drop(last);
+        // Cancel the final part before the earlier part is submitted.
+        let (index, mut parts) = make_parts();
+        drop(parts.pop().unwrap());
+        assert_eq!(native.dynamic_slot_taken(index), Some(true));
+        let (_, lists, order) = parts.pop().unwrap();
+        let gate = host.test_upload_gate();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let signal = gate.clone();
+        let rescue = std::thread::spawn(move || {
+            let timed_out = wait.recv_timeout(Duration::from_secs(5)).is_err();
+            unsafe { signal.Signal(1).unwrap() };
+            timed_out
+        });
+        host.execute_late(lists, order);
+        let held = native.dynamic_slot_taken(index) == Some(true);
+        let pending = unsafe { gate.GetCompletedValue() } == 0;
+        let _ = release.send(());
+        let timed_out = rescue.join().unwrap();
+        crate::host::settle_for_fence();
+        assert!(!timed_out && pending && held, "range released before fence or submission blocked");
+        assert_eq!(native.dynamic_slot_taken(index), Some(false));
+        assert!(unsafe { std::slice::from_raw_parts(output, 64) }.iter().all(|&b| b == 0x5a));
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(h, 0x10)(h), 0);
+        eprintln!("descriptor retirement: split cancellation, allocator identity and fence completion verified");
+    }
 
     /// The first part must keep direct bytes even if a later part is
     /// abandoned; an outstanding D3D12 fence prevents allocator reuse.
