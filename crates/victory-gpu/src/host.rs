@@ -3900,6 +3900,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod resource_hazards;
 mod submission_plan;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
@@ -8732,7 +8733,11 @@ impl Batch {
             return;
         }
         let started = std::time::Instant::now();
-        if self.fills.len() < FEW {
+        // Preserve recorded order when known virtual ranges conflict. The
+        // opt-in does not expand the existing parallel-fill alias contract.
+        let serial = self.fills.len() < FEW
+            || (resource_hazards::enabled() && !resource_hazards::parallel_allowed(&self.fills));
+        if serial {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
