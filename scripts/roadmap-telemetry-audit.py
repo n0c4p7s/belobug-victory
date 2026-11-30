@@ -236,7 +236,7 @@ AREAS={
  'redundant_page_mapping':['SerialChecked','SerialSameBacking','BatchChecked','BatchSameBacking'],
  'batched_virtual_memory_operations':['AliasBatchRequestedPages','AliasBatchAdjacentPairs','AliasBatchSerial','AliasBatchParallel','BatchChange','BatchPages','BatchAdjacentPairs'],
  'physical_memory_mapping_optimization':['BatchPrepare','BatchKernel','BatchPublish','MapViewPath','UnmapViewPath'],
- 'native_command_allocator_lifecycle':['NativeAllocatorCreate','NativeListCreate','PreludeCreate','NativeAllocatorReset','NativeListReset'],
+ 'native_command_allocator_lifecycle':['NativeAllocatorCreate','NativeListCreate','PreludeCreate','NativeAllocatorReset','NativeListReset','NativeAllocatorReplacementReuse'],
  'gpu_resident_resource_architecture':['ResidencyOom','ResidencyStagingDeferred'],
  'relay_landing_optimization':['RelayLanding','RelayReadbacks','RelayCardDone','RelayOwnLanded','RelayDescriptorRelease','RelaySignal','RelayWrite','RelayBury'],
  'descriptor_optimization':['DynamicLockSample','DynamicFindSample','DynamicTakeSample','DynamicReleaseSample','DynamicSlotsRequested','DynamicSlotsReleased','TableLookup','TableHit','TableReadyHit','RootBindRequest','RootBindWrite','NullTemplateAttempt','NullTemplateHit'],

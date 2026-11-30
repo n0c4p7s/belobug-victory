@@ -134,6 +134,10 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// One-shot admission: detach installed a freshly opened, then closed,
+    /// replacement. Its allocator has not been used for a real recording.
+    #[cfg(windows)]
+    fresh_replacement: bool,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -261,6 +265,15 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Skip only the redundant allocator reset of a closed replacement, once.
+/// The native list Reset and all logical cleanup still run. Never applies
+/// to a completed recording returned to IDLE or to a normal list reset.
+#[cfg(windows)]
+fn reuse_replacement_allocator() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_ALLOCATOR_REPLACEMENT_REUSE").is_some_and(|v| v == "1"))
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
@@ -354,6 +367,7 @@ fn cut(this: This, wait: ValueWait) {
         tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
     }
     if let Some(done) = list.host.replace(fresh) {
+        list.fresh_replacement = false;
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
     }
@@ -428,6 +442,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
+        list.fresh_replacement = reuse_replacement_allocator();
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -508,6 +523,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
+            (*list).fresh_replacement = reuse_replacement_allocator();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
@@ -646,6 +662,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        fresh_replacement: false,
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -699,16 +717,21 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     #[cfg(windows)]
-    {
+    let fresh_replacement = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
-    }
+        std::mem::take(&mut list.fresh_replacement)
+    };
     #[cfg(windows)]
     with_state(this, |host, state| {
-        host.reset();
+        if fresh_replacement {
+            host.reset_after_replacement();
+        } else {
+            host.reset();
+        }
         state.reset(pipeline);
     });
     crate::pipeline::bound(pipeline);
@@ -2245,6 +2268,7 @@ fn value_written(this: This, address: u64, value: u64) {
         };
         current.close();
         if let Some(done) = list.host.replace(fresh) {
+            list.fresh_replacement = false;
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.
             let waits = std::mem::take(&mut list.gate);
@@ -2404,6 +2428,98 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Two real native recordings, separated by the one-shot replacement
+    /// reset. Exercise ordinary detach and split detach with cancellation.
+    /// The original allocator must not be offered for reuse before the GPU
+    /// fence, and both recordings must produce the expected copy output.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    #[ignore = "requires isolated replacement reuse, roadmap profile, relay=2, bury lag=0 and D3D12"]
+    fn native_allocator_replacement_reuse_fence() {
+        use crate::roadmap_profile::{Metric, test_calls};
+        use std::time::Duration;
+        use windows::core::Interface;
+        assert!(reuse_replacement_allocator());
+        assert!(crate::roadmap_profile::enabled());
+        assert!(crate::host::late() && crate::host::relay_exact());
+        assert!(pools());
+        assert_eq!(std::env::var("VICTORY_BURY_LAG").as_deref(), Ok("0"));
+        let host = crate::host::host().expect("D3D12 host required");
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let (src, input) = host.upload_buffer(64).unwrap();
+        let (dst, output) = host.shared_buffer(64).unwrap();
+        let mut list = boxed(0, null, false);
+        let this: This = std::ptr::from_mut(list.as_mut()).cast_const().cast();
+        let id = |list: &crate::host::HostList| Interface::as_raw(&*list.list) as usize;
+        let skipped = || test_calls(Metric::NativeAllocatorReplacementReuse);
+        for split in [false, true] {
+            unsafe { input.write_bytes(0x5a, 64) };
+            let first = list.host.take().unwrap();
+            let original = id(&first);
+            unsafe { first.list.CopyBufferRegion(&dst, 0, &src, 0, 64) };
+            first.close();
+            let (lists, order) = if split {
+                list.earlier.push(Part { waits: Vec::new(), host: first });
+                list.gate.push(ValueWait { address: input as u64, comparison: 8, reference: 0, wide: false });
+                let last = host.new_list().unwrap();
+                last.close();
+                list.host = Some(last);
+                let mut parts = detach_parts(&[this]);
+                assert_eq!(parts.len(), 2);
+                drop(parts.pop().unwrap()); // abandon the unsubmitted last part
+                let (_, lists, order) = parts.pop().unwrap();
+                (lists, order)
+            } else {
+                list.host = Some(first);
+                detach(&[this])
+            };
+            assert_eq!(lists.len(), 1);
+            assert_eq!(order, vec![0]);
+            assert_eq!(id(lists[0].host()), original);
+            assert!(list.fresh_replacement);
+            assert_ne!(id(list.host.as_ref().unwrap()), original);
+            let gate = host.test_upload_gate();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let signal = gate.clone();
+            let rescue = std::thread::spawn(move || {
+                let timed_out = wait.recv_timeout(Duration::from_secs(5)).is_err();
+                unsafe { signal.Signal(1).unwrap() };
+                timed_out
+            });
+            host.execute_late(lists, order);
+            // Do not panic on checks until the GPU gate has been released.
+            let not_idle = !IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.iter().any(|entry| id(&entry.0) == original);
+            let before = skipped();
+            let hr = reset(this, allocator, null);
+            let consumed = !list.fresh_replacement && skipped() == before + 1;
+            let pending = unsafe { gate.GetCompletedValue() } == 0;
+            let _ = release.send(());
+            let timed_out = rescue.join().unwrap();
+            crate::host::settle_for_fence();
+            assert_eq!(hr, S_OK);
+            assert!(!timed_out && pending && not_idle && consumed,
+                "replacement reset blocked, failed admission or recycled an in-flight list");
+            assert!(unsafe { std::slice::from_raw_parts(output, 64) }.iter().all(|&b| b == 0x5a));
+            // The replacement really records and executes independent work.
+            unsafe { input.write_bytes(0xa6, 64) };
+            let second = list.host.as_ref().unwrap();
+            unsafe { second.list.CopyBufferRegion(&dst, 0, &src, 0, 64) };
+            second.close();
+            host.execute(&[second]);
+            assert!(unsafe { std::slice::from_raw_parts(output, 64) }.iter().all(|&b| b == 0xa6));
+            let before = skipped();
+            let resets = test_calls(Metric::NativeAllocatorReset);
+            assert_eq!(reset(this, allocator, null), S_OK);
+            assert_eq!(skipped(), before, "a real recording must not use the one-shot path");
+            assert!(test_calls(Metric::NativeAllocatorReset) > resets);
+        }
+        close(this);
+        drop(list);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(allocator, 0x10)(allocator), 0);
+    }
 
     /// Real heap and real detached parts. Exercise both cancellation orders,
     /// then hold a submitted part behind an actual D3D12 fence.

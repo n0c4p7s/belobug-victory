@@ -6647,6 +6647,19 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.reset_impl(true);
+    }
+
+    /// The caller consumed the one-shot marker of a newly acquired, closed
+    /// replacement. D3D12 allows sequential recordings on one allocator
+    /// without Reset of the allocator between them. The replacement's
+    /// allocator is new or was reset on completed-list recycling; it is
+    /// distinct from the recording that was detached for submission.
+    pub(crate) fn reset_after_replacement(&self) {
+        self.reset_impl(false);
+    }
+
+    fn reset_impl(&self, reset_allocator: bool) {
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -6679,12 +6692,15 @@ impl HostList {
                 give_batch_buffers(buffers);
             }
         }
-        // SAFETY: the list is not executing.
+        // SAFETY: the list is not executing. The opt-in replacement path
+        // skips only the allocator reset, never the list reset.
         let reset = unsafe {
-            let allocator = {
+            let allocator = if reset_allocator {
                 #[cfg(feature = "diagnostics")]
                 let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::NativeAllocatorReset, None);
                 self.allocator.Reset()
+            } else {
+                Ok(())
             };
             allocator.and_then(|()| {
                 #[cfg(feature = "diagnostics")]
@@ -6694,6 +6710,10 @@ impl HostList {
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
+        }
+        #[cfg(feature = "diagnostics")]
+        if !reset_allocator {
+            crate::roadmap_profile::add(crate::roadmap_profile::Metric::NativeAllocatorReplacementReuse, 1);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);

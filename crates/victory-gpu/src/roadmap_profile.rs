@@ -25,6 +25,7 @@ metrics!(
     DynamicLockSample, DynamicFindSample, DynamicTakeSample, DynamicReleaseSample,
     DynamicSlotsRequested, DynamicSlotsReleased, TableLookup, TableHit, TableReadyHit,
     RootBindRequest, RootBindWrite, NullTemplateAttempt, NullTemplateHit,
+    NativeAllocatorReplacementReuse,
 );
 
 const BANKS: usize = 32;
@@ -114,6 +115,11 @@ pub(crate) fn report(sample: u64, elapsed_ms: u64, frame: u64) {
             calls_total = v[0], units_total = v[1], ns_total = v[2], max_ns = v[3],
             "roadmap.profile.metric");
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_calls(metric: Metric) -> u64 {
+    COUNTS.iter().map(|b| b.0[metric as usize].calls.load(Relaxed)).sum()
 }
 
 #[cfg(test)]
