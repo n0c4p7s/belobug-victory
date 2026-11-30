@@ -241,6 +241,11 @@ unsafe impl Send for Idle {}
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
+// Minimum remaining pool occupancy since the last sweep. All updates are
+// made under IDLE, so an acquisition cannot race the sampling boundary.
+#[cfg(windows)]
+static IDLE_LOW_WATER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Idle host lists and their retained scratch bytes (not driver allocator bytes).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn idle_accounting() -> (u64, u64) {
@@ -256,6 +261,67 @@ pub(crate) fn idle_accounting() -> (u64, u64) {
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+
+/// The ordinary admission caps stay unchanged. Only excess lists that
+/// survived an entire observation interval can be released under pressure.
+#[cfg(windows)]
+const IDLE_RESERVE: usize = 192;
+#[cfg(windows)]
+const IDLE_TRIM_MAX: usize = 16;
+
+#[cfg(windows)]
+fn adaptive_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_POOL_ADAPTIVE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+fn idle_trim_count(low: usize, current: usize, pressure: bool) -> usize {
+    if pressure { low.min(current).saturating_sub(IDLE_RESERVE).min(IDLE_TRIM_MAX) } else { 0 }
+}
+
+/// Remove only the oldest entries; fresh_list still takes the newest.
+/// The caller drops the removed native objects outside IDLE.
+#[cfg(windows)]
+fn take_oldest_idle(idle: &mut (Vec<Idle>, u64), count: usize) -> Vec<Idle> {
+    let count = count.min(idle.0.len());
+    let removed: Vec<_> = idle.0.drain(..count).collect();
+    idle.1 -= removed.iter().map(|Idle(_, bytes)| *bytes).sum::<u64>();
+    removed
+}
+
+/// Called from the existing once-per-second submission sweep. Never trims
+/// queued, executing, landed-but-not-recycled or thin backing lists.
+#[cfg(windows)]
+pub(crate) fn trim_idle_pool() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !adaptive_pool() || !pools() { return; }
+    let pressure = crate::residency::command_pool_pressure().unwrap_or(false);
+    let (removed, low) = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let low = IDLE_LOW_WATER.load(Relaxed).min(idle.0.len());
+        let count = idle_trim_count(low, idle.0.len(), pressure);
+        let removed = take_oldest_idle(&mut idle, count);
+        IDLE_LOW_WATER.store(idle.0.len(), Relaxed);
+        (removed, low)
+    };
+    #[cfg(feature = "diagnostics")]
+    if pressure {
+        crate::roadmap_profile::add(crate::roadmap_profile::Metric::NativeIdlePoolPressureSweep, low as u64);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = low;
+    if !removed.is_empty() {
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::roadmap_profile::add(crate::roadmap_profile::Metric::NativeIdlePoolTrim, removed.len() as u64);
+            let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::NativeIdlePoolTrimWork, Some("command pool: dropping idle lists"));
+            drop(removed);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        drop(removed);
+    }
+}
 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
@@ -284,8 +350,17 @@ fn fresh_list() -> Option<crate::host::HostList> {
         if let Some(Idle(_, bytes)) = &taken {
             idle.1 -= bytes;
         }
+        if adaptive_pool() {
+            IDLE_LOW_WATER.fetch_min(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
+        }
         taken
     };
+    #[cfg(feature = "diagnostics")]
+    crate::roadmap_profile::add(if idle.is_some() {
+        crate::roadmap_profile::Metric::NativeIdlePoolHit
+    } else {
+        crate::roadmap_profile::Metric::NativeIdlePoolMiss
+    }, 1);
     match idle {
         Some(Idle(list, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
@@ -2428,6 +2503,59 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn native_idle_pool_retention_policy() {
+        assert_eq!(idle_trim_count(512, 512, false), 0);
+        assert_eq!(idle_trim_count(0, 512, true), 0); // first sweep / empty pool
+        assert_eq!(idle_trim_count(83, 344, true), 0); // recent demand
+        assert_eq!(idle_trim_count(IDLE_RESERVE, 512, true), 0);
+        assert_eq!(idle_trim_count(IDLE_RESERVE + 1, 512, true), 1);
+        assert_eq!(idle_trim_count(512, IDLE_RESERVE + 3, true), 3);
+        assert_eq!(idle_trim_count(512, 512, true), IDLE_TRIM_MAX);
+        let mut current = 512;
+        for _ in 0..100 { current -= idle_trim_count(current, current, true); }
+        assert_eq!(current, IDLE_RESERVE);
+    }
+
+    /// Local pool, real completed GPU recordings. The synthetic byte weights
+    /// exercise accounting without allocating hundreds of driver objects.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires isolated D3D12 device; run on WARP and hardware"]
+    fn native_idle_pool_gpu_reuse_after_trim() {
+        let host = crate::host::host().expect("D3D12 host required");
+        let (src, input) = host.upload_buffer(64).unwrap();
+        let (dst, output) = host.shared_buffer(64).unwrap();
+        // SAFETY: mapped source, no GPU use yet.
+        unsafe { input.write_bytes(0x35, 64) };
+        let mut local = (Vec::new(), 0u64);
+        for bytes in [11u64, 23, 41] {
+            let list = host.new_list().unwrap();
+            // SAFETY: open list and live source/destination.
+            unsafe { list.list.CopyBufferRegion(&dst, 0, &src, 0, 64) };
+            list.close();
+            host.execute(&[&list]);
+            // SAFETY: execute waits for completion; mapped output remains live.
+            assert!(unsafe { std::slice::from_raw_parts(output, 64) }.iter().all(|&b| b == 0x35));
+            list.reset();
+            local.0.push(Idle(list, bytes));
+            local.1 += bytes;
+        }
+        let removed = take_oldest_idle(&mut local, 2);
+        assert_eq!(removed.iter().map(|Idle(_, bytes)| *bytes).collect::<Vec<_>>(), vec![11, 23]);
+        assert_eq!((local.0.len(), local.1), (1, 41));
+        drop(removed);
+        let Idle(list, bytes) = local.0.pop().unwrap();
+        assert_eq!(bytes, 41);
+        // SAFETY: earlier execution completed before modifying the source.
+        unsafe { input.write_bytes(0x9c, 64) };
+        unsafe { list.list.CopyBufferRegion(&dst, 0, &src, 0, 64) };
+        list.close();
+        host.execute(&[&list]);
+        assert!(unsafe { std::slice::from_raw_parts(output, 64) }.iter().all(|&b| b == 0x9c));
+    }
 
     /// Two real native recordings, separated by the one-shot replacement
     /// reset. Exercise ordinary detach and split detach with cancellation.

@@ -556,6 +556,7 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    crate::list::trim_idle_pool();
     if crate::residency::pressured() {
         trim_spare_chunks();
     }

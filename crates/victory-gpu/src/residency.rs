@@ -133,6 +133,18 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// Separate observation for adaptive command-pool retention, independent
+/// of VICTORY_RESIDENCY and its texture admission policy. Called only from
+/// the existing sweep. On sampling failure keep the hysteresis state but
+/// return None so the pool does not trim on stale data.
+pub(crate) fn command_pool_pressure() -> Option<bool> {
+    static PRESSURE: AtomicBool = AtomicBool::new(false);
+    let status = memory_status()?;
+    let pressure = next_pressure(PRESSURE.load(Ordering::Relaxed), status.ullAvailPhys, status.ullAvailPageFile);
+    PRESSURE.store(pressure, Ordering::Relaxed);
+    Some(pressure)
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     if !on() {

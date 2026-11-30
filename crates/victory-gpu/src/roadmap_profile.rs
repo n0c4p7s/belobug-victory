@@ -26,6 +26,7 @@ metrics!(
     DynamicSlotsRequested, DynamicSlotsReleased, TableLookup, TableHit, TableReadyHit,
     RootBindRequest, RootBindWrite, NullTemplateAttempt, NullTemplateHit,
     NativeAllocatorReplacementReuse,
+    NativeIdlePoolHit, NativeIdlePoolMiss, NativeIdlePoolPressureSweep, NativeIdlePoolTrim, NativeIdlePoolTrimWork,
 );
 
 const BANKS: usize = 32;
