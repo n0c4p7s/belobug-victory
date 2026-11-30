@@ -103,6 +103,8 @@ mod tdr;
 #[cfg(windows)]
 mod texture;
 pub mod timeline;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod roadmap_profile;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]

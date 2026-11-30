@@ -4253,6 +4253,8 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        #[cfg(feature = "diagnostics")]
+        let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::PreludeCreate, Some("roadmap: prelude create"));
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
@@ -4278,15 +4280,16 @@ impl Host {
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let allocator: ID3D12CommandAllocator = {
+                #[cfg(feature = "diagnostics")]
+                let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::NativeAllocatorCreate, Some("roadmap: allocator create"));
+                self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?
+            };
+            let list: ID3D12GraphicsCommandList = {
+                #[cfg(feature = "diagnostics")]
+                let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::NativeListCreate, Some("roadmap: list create"));
+                self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?
+            };
             let prelude = OnceLock::new();
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
@@ -5102,6 +5105,8 @@ impl Host {
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+        #[cfg(feature = "diagnostics")]
+        let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::RelayLanding, None);
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
@@ -5169,26 +5174,42 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                    {
+                        #[cfg(feature = "diagnostics")]
+                        let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::RelayReadbacks, Some("roadmap: relay readbacks"));
+                        for &i in &flight.order {
+                            read_backs(flight.lists[i].host());
+                        }
                     }
                     if let Some(card) = flight.card {
+                        #[cfg(feature = "diagnostics")]
+                        let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::RelayCardDone, Some("roadmap: relay card done"));
                         self.card_done(card);
                     }
                     if let Some(own) = flight.own {
+                        #[cfg(feature = "diagnostics")]
+                        let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::RelayOwnLanded, Some("roadmap: relay own landed"));
                         own.landed();
                     }
-                    for detached in &mut flight.lists {
-                        detached.release_tables();
+                    {
+                        #[cfg(feature = "diagnostics")]
+                        let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::RelayDescriptorRelease, Some("roadmap: relay descriptor retirement"));
+                        for detached in &mut flight.lists {
+                            detached.release_tables();
+                        }
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
+                    #[cfg(feature = "diagnostics")]
+                    let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::RelayWrite, None);
                     what.write(at as *mut u8, bytes);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
+                    #[cfg(feature = "diagnostics")]
+                    let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::RelaySignal, Some("roadmap: relay signal"));
                     crate::fence::set(fence as crate::object::This, value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
@@ -5196,6 +5217,8 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+            #[cfg(feature = "diagnostics")]
+            let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::RelayBury, Some("roadmap: relay bury"));
             bury(last);
         }
         stage.next("landing: the rest");
@@ -6658,9 +6681,16 @@ impl HostList {
         }
         // SAFETY: the list is not executing.
         let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+            let allocator = {
+                #[cfg(feature = "diagnostics")]
+                let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::NativeAllocatorReset, None);
+                self.allocator.Reset()
+            };
+            allocator.and_then(|()| {
+                #[cfg(feature = "diagnostics")]
+                let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::NativeListReset, None);
+                self.list.Reset(&self.allocator, None)
+            })
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));

@@ -1374,6 +1374,8 @@ extern "system" fn close(this: QueueRef) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    #[cfg(feature = "diagnostics")]
+    let _profile = victory_gpu::roadmap_profile::scope(victory_gpu::roadmap_profile::Metric::StorageExecute, None);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1417,9 +1419,13 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            #[cfg(feature = "diagnostics")]
+            let _profile = victory_gpu::roadmap_profile::scope(victory_gpu::roadmap_profile::Metric::StorageBcpack, Some("roadmap: stream bcpack"));
+            bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        }
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -1435,6 +1441,8 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    #[cfg(feature = "diagnostics")]
+    let _profile = victory_gpu::roadmap_profile::scope(victory_gpu::roadmap_profile::Metric::StorageInflate, Some("roadmap: stream inflate"));
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1540,6 +1548,10 @@ const READ_RETRIES: u32 = 8;
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    #[cfg(feature = "diagnostics")]
+    let _profile = victory_gpu::roadmap_profile::scope(victory_gpu::roadmap_profile::Metric::StorageRead, Some("roadmap: stream read"));
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::roadmap_profile::add(victory_gpu::roadmap_profile::Metric::StorageReadBytes, out.len() as u64);
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
@@ -1596,6 +1608,8 @@ fn into_destination(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    #[cfg(feature = "diagnostics")]
+    let _profile = victory_gpu::roadmap_profile::scope(victory_gpu::roadmap_profile::Metric::StorageDestination, Some("roadmap: stream destination"));
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
@@ -1648,6 +1662,8 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    #[cfg(feature = "diagnostics")]
+    let _profile = victory_gpu::roadmap_profile::scope(victory_gpu::roadmap_profile::Metric::StoragePages, Some("roadmap: stream pages"));
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {

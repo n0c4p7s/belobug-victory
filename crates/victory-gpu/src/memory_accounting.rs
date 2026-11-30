@@ -94,6 +94,7 @@ pub(crate) fn report(input: Inputs, traffic: Traffic) {
     let sample = NEXT.fetch_add(1, Relaxed) + 1;
     let elapsed_ms = crate::host::now_ms();
     let frame = crate::queue::presented();
+    crate::roadmap_profile::report(sample, elapsed_ms, frame);
     let schema = 1u64;
     if let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample() {
         PEAK_PRIVATE.fetch_max(private, Relaxed);

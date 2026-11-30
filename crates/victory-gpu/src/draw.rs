@@ -1966,7 +1966,11 @@ impl State {
     /// Only the native binding is deduplicated. All readiness, writes and
     /// resource ownership have already been handled by the caller.
     fn bind_root_table(&mut self, list: &HostList, param: u32, handle: D3D12_GPU_DESCRIPTOR_HANDLE, compute: bool) {
+        #[cfg(feature = "diagnostics")]
+        crate::roadmap_profile::add(crate::roadmap_profile::Metric::RootBindRequest, 1);
         let write = || {
+            #[cfg(feature = "diagnostics")]
+            crate::roadmap_profile::add(crate::roadmap_profile::Metric::RootBindWrite, 1);
             // SAFETY: an open list; the slot is in the bound view heap.
             unsafe {
                 if compute {
@@ -3538,7 +3542,11 @@ impl State {
             });
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            #[cfg(feature = "diagnostics")]
+            crate::roadmap_profile::add(crate::roadmap_profile::Metric::TableLookup, 1);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                #[cfg(feature = "diagnostics")]
+                crate::roadmap_profile::add(crate::roadmap_profile::Metric::TableHit, 1);
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -3547,6 +3555,8 @@ impl State {
                     && known.epoch == list.epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
+                    #[cfg(feature = "diagnostics")]
+                    crate::roadmap_profile::add(crate::roadmap_profile::Metric::TableReadyHit, 1);
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }

@@ -268,7 +268,8 @@ def main():
             version_args.extend(('--end-ms', args.version_end_ms))
         audits = {'diagnostic': run_audit('diagnostic-audit.py', diagnostic_args),
                   'shadow': run_audit('shadow-profile-audit.py', [args.session]),
-                  'resource_version': run_audit('resource-version-audit.py', version_args)}
+                  'resource_version': run_audit('resource-version-audit.py', version_args),
+                  'roadmap': run_audit('roadmap-telemetry-audit.py', [args.session])}
         result = {'schema': 1, 'session': str(args.session), 'identity': {
             k: meta.get(k) for k in ('git_commit', 'git_dirty', 'binary_sha256', 'mode')},
             'settings': meta.get('settings', {}), 'capture': summary,

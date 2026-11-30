@@ -1892,11 +1892,23 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        #[cfg(feature = "diagnostics")]
+        let profile = crate::roadmap_profile::sample();
+        #[cfg(feature = "diagnostics")]
+        crate::roadmap_profile::add(crate::roadmap_profile::Metric::DynamicSlotsRequested, u64::from(n));
+        #[cfg(feature = "diagnostics")]
+        let lock_profile = crate::roadmap_profile::sampled(profile, crate::roadmap_profile::Metric::DynamicLockSample);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        drop(lock_profile);
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        let found = if enough { guard.find(n) } else { None };
+        let found = if enough {
+            #[cfg(feature = "diagnostics")]
+            let _profile = crate::roadmap_profile::sampled(profile, crate::roadmap_profile::Metric::DynamicFindSample);
+            guard.find(n)
+        } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1913,7 +1925,11 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        guard.take(first, n);
+        {
+            #[cfg(feature = "diagnostics")]
+            let _profile = crate::roadmap_profile::sampled(profile, crate::roadmap_profile::Metric::DynamicTakeSample);
+            guard.take(first, n);
+        }
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         Some(self.count + first as u32)
     }
@@ -2784,8 +2800,12 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        let _profile = crate::roadmap_profile::sampled(crate::roadmap_profile::sample(), crate::roadmap_profile::Metric::DynamicReleaseSample);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(given) = guard.release(at, n) {
+            #[cfg(feature = "diagnostics")]
+            crate::roadmap_profile::add(crate::roadmap_profile::Metric::DynamicSlotsReleased, u64::from(given));
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2883,8 +2903,12 @@ impl HostHeap {
         if self.sampler {
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::roadmap_profile::add(crate::roadmap_profile::Metric::NullTemplateAttempt, 1);
         let Some(from) = staged(false, which) else { return false };
         self.copy_from(to, from);
+        #[cfg(feature = "diagnostics")]
+        crate::roadmap_profile::add(crate::roadmap_profile::Metric::NullTemplateHit, 1);
         true
     }
 

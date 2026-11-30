@@ -630,11 +630,16 @@ pub(crate) fn stream_notice() -> bool {
     *ON
 }
 
+#[cfg(feature = "diagnostics")]
+use victory_gpu::roadmap_profile::{self as roadmap, Metric};
+
 /// The views, changed by the title's mapping calls; held for as long as
 /// those take (the host maps, commits and unmaps under it).
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
 
 fn physical() -> MutexGuard<'static, Physical> {
+    #[cfg(feature = "diagnostics")]
+    let _profile = roadmap::scope(Metric::PhysicalLock, Some("roadmap: physical lock acquisition"));
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1236,7 +1241,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = {
+        #[cfg(feature = "diagnostics")]
+        let _profile = roadmap::scope(Metric::RemapGate, Some("roadmap: remap gate acquisition"));
+        victory_gpu::title_memory_remapping()
+    };
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
@@ -1316,11 +1325,40 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    #[cfg(feature = "diagnostics")]
+    let _profile = roadmap::scope(Metric::AliasRange, Some("roadmap: alias range"));
+    #[cfg(feature = "diagnostics")]
+    roadmap::add(Metric::AliasRangePages, len.div_ceil(PAGE) as u64);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
+    // Read-only, bounded prefix sample of disjoint aligned ranges. A view
+    // must be exactly one page. Equal backing does NOT authorize a skip.
+    #[cfg(feature = "diagnostics")]
+    if roadmap::enabled() && len > 0 && from != 0 && len % PAGE == 0 && to % PAGE == 0 && from % PAGE == 0
+        && let (Some(to_end), Some(from_end)) = (to.checked_add(len), from.checked_add(len))
+        && (to_end <= from || from_end <= to)
+    {
+        let checked = (len / PAGE).min(64);
+        let mut same = 0u64;
+        for k in 0..checked {
+            let at = k * PAGE;
+            if let Some(source) = physical.slice_at(from + at)
+                && let Some((size, dest)) = physical.views.get(&(to + at))
+                && *size == PAGE && dest.index == source.index && Arc::ptr_eq(&dest.section, &source.section)
+            {
+                same += 1;
+            }
+        }
+        roadmap::add(Metric::SerialChecked, checked as u64);
+        roadmap::add(Metric::SerialSameBacking, same);
+    }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = {
+        #[cfg(feature = "diagnostics")]
+        let _profile = roadmap::scope(Metric::RemapGate, Some("roadmap: remap gate acquisition"));
+        victory_gpu::title_memory_remapping()
+    };
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1339,11 +1377,32 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    #[cfg(feature = "diagnostics")]
+    let _profile = roadmap::scope(Metric::AliasBatch, Some("roadmap: alias batch"));
+    #[cfg(feature = "diagnostics")]
+    if roadmap::enabled() {
+        roadmap::add(Metric::AliasBatchRanges, ranges.len() as u64);
+        let pages = ranges.iter().fold(0u64, |sum, &(_, _, len)| sum.saturating_add(len.div_ceil(PAGE as u64)));
+        roadmap::add(Metric::AliasBatchRequestedPages, pages);
+        let adjacent = ranges.windows(2).filter(|r| {
+            let ((to, from, len), (next_to, next_from, next_len)) = (r[0], r[1]);
+            len != 0 && next_len != 0 && to % PAGE as u64 == 0 && next_to % PAGE as u64 == 0
+                && len % PAGE as u64 == 0 && next_len % PAGE as u64 == 0
+                && to.checked_add(len) == Some(next_to)
+                && ((from == 0 && next_from == 0) || (from != 0 && next_from != 0 && from % PAGE as u64 == 0
+                    && next_from % PAGE as u64 == 0 && from.checked_add(len) == Some(next_from)))
+        }).count();
+        roadmap::add(Metric::AliasBatchAdjacentPairs, adjacent as u64);
+    }
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
+        #[cfg(feature = "diagnostics")]
+        roadmap::add(Metric::AliasBatchSerial, 1);
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
+    #[cfg(feature = "diagnostics")]
+    roadmap::add(Metric::AliasBatchParallel, 1);
     // By the page: the address, and the one whose page it is to show.
     let pages: Vec<(usize, Option<usize>)> = ranges
         .iter()
@@ -1373,7 +1432,11 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = {
+            #[cfg(feature = "diagnostics")]
+            let _profile = roadmap::scope(Metric::RemapGate, Some("roadmap: remap gate acquisition"));
+            victory_gpu::title_memory_remapping()
+        };
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1411,7 +1474,11 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = {
+            #[cfg(feature = "diagnostics")]
+            let _profile = roadmap::scope(Metric::RemapGate, Some("roadmap: remap gate acquisition"));
+            victory_gpu::title_memory_remapping()
+        };
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1557,6 +1624,37 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    #[cfg(feature = "diagnostics")]
+    let _profile = roadmap::scope(Metric::BatchChange, Some("roadmap: grouped mapping"));
+    #[cfg(feature = "diagnostics")]
+    if roadmap::enabled() {
+        let mut checked = 0u64;
+        let mut same = 0u64;
+        for op in &ops {
+            if let Some(source) = &op.slice {
+                checked += 1;
+                if let Some((size, dest)) = physical.views.get(&op.at)
+                    && *size == PAGE && dest.index == source.index && Arc::ptr_eq(&dest.section, &source.section)
+                {
+                    same += 1;
+                }
+            }
+        }
+        let adjacent = ops.windows(2).filter(|pair| {
+            let (a, b) = (&pair[0], &pair[1]);
+            a.at.checked_add(PAGE) == Some(b.at) && match (&a.slice, &b.slice) {
+                (Some(a), Some(b)) => Arc::ptr_eq(&a.section, &b.section) && a.index.checked_add(1) == Some(b.index),
+                (None, None) => true,
+                _ => false,
+            }
+        }).count();
+        roadmap::add(Metric::BatchPages, ops.len() as u64);
+        roadmap::add(Metric::BatchChecked, checked);
+        roadmap::add(Metric::BatchSameBacking, same);
+        roadmap::add(Metric::BatchAdjacentPairs, adjacent as u64);
+    }
+    #[cfg(feature = "diagnostics")]
+    let preparing = roadmap::scope(Metric::BatchPrepare, Some("roadmap: mapping prepare"));
     for op in &mut ops {
         let there = physical
             .views
@@ -1591,7 +1689,15 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             op.own = true;
         }
     }
-    let done = pool::all(ops);
+    #[cfg(feature = "diagnostics")]
+    drop(preparing);
+    let done = {
+        #[cfg(feature = "diagnostics")]
+        let _profile = roadmap::scope(Metric::BatchKernel, Some("roadmap: mapping worker join"));
+        pool::all(ops)
+    };
+    #[cfg(feature = "diagnostics")]
+    let _publishing = roadmap::scope(Metric::BatchPublish, Some("roadmap: mapping publish"));
     let mut ok = true;
     for (op, done) in done {
         match op.slice {
@@ -1734,6 +1840,8 @@ mod pool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    #[cfg(feature = "diagnostics")]
+    let _profile = roadmap::scope(Metric::MapViewPath, Some("roadmap: map view path"));
     let own = physical.holes.remove(&base) == Some(len) && lean();
     if !show(base, len, &slice, own) {
         return false;
@@ -1867,6 +1975,8 @@ fn commit_limit_message(
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    let _profile = roadmap::scope(Metric::UnmapViewPath, Some("roadmap: unmap view path"));
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
