@@ -139,6 +139,8 @@ pub(crate) fn report(input: Inputs, traffic: Traffic) {
         local_buffer_bytes, local_bvh_bytes,
         "memory.accounting.shadows");
 
+    crate::inplace::physical_identity::report(sample, elapsed_ms, frame);
+
     let (idle_lists, idle_scratch) = crate::list::idle_accounting();
     let (thin_backs, thin_cold_backs, thin_words, thin_bytes, thin_ready) = crate::list::thin::pool_accounting();
     let (started, finished) = crate::host::submissions();

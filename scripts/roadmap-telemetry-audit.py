@@ -92,7 +92,7 @@ PATTERNS = {
     'card_fetch_mb_per_frame': r'pieces compared on the card, [\d.]+ of them fetched \(([\d.]+) MB\)',
 }
 PATTERNS = {k: re.compile(v) for k, v in PATTERNS.items()}
-STRUCTURED = ('os', 'dxgi', 'title', 'shadows', 'commands', 'caches', 'traffic')
+STRUCTURED = ('os', 'dxgi', 'title', 'shadows', 'commands', 'caches', 'traffic', 'physical_identity')
 
 
 def parse_logs(bundle):
@@ -253,6 +253,7 @@ def audit(bundle):
                         'observed':observed,'zero_calls':[m for m in present if m not in observed], 'missing':[m for m in metrics if m not in present]}
     # Legacy data remain useful even if the new profiler was not enabled.
     coverage['physical_page_mapping']['legacy_stream']=stream['status']
+    coverage['physical_page_mapping']['identity_census']='available' if 'physical_identity' in accounting else 'missing'
     coverage['virtual_address_space_contention']['legacy_stream']=stream['status']
     coverage['directstorage_critical_path']['legacy_stream']=stream['status']
     coverage['virtual_address_space_contention']['legacy_periodic']=[k for k in periodic if k.startswith(('guard_','watch_','texture_remap_'))]
@@ -271,6 +272,7 @@ def audit(bundle):
              'M alias counts can include both wrapper and nested range; kernel duration includes scheduling/other costs, not pure address-space lock time.',
              'DirectStorage destination includes the fill; read/decode/page stages overlap. R timestamps have millisecond resolution.',
              'DXGI usage/budgets and shadow spans do not prove physical residency, exclusive ownership, or actual shader/CPU access bounds.',
+             'Physical identity census uses a bounded prefix of registered buffers and only fully covered contiguous section ranges. Alias excess is logical overlap of notified backing, not reclaimable memory; no GPU access/lifetime proof.',
              'Timeline durations omit unrecorded short spans; trace filenames are requested times, not aligned clocks.',
              'No automatic skip, residency, remapping, retirement, or correctness decisions.']}
 

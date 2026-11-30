@@ -34,6 +34,12 @@ impl Registration {
         Binding { identity: self.0.clone(), generation: self.0.generation.load(Ordering::Acquire) }
     }
 
+    /// Point-in-time virtual registration identity, collected under BUFFERS.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn identity(&self) -> (u64, u64) {
+        (self.0.id, self.0.generation.load(Ordering::Acquire))
+    }
+
     /// Called under the registry write lock, before detaching a host copy.
     pub(super) fn invalidate_binding(&self) {
         self.0.generation.fetch_update(Ordering::AcqRel, Ordering::Acquire,

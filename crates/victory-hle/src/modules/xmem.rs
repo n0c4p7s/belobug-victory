@@ -2296,6 +2296,52 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
+    /// Observes real XMem notifications, not a second synthetic mapping table.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires isolated VICTORY_PHYSICAL_IDENTITY=1"]
+    fn physical_identity_xmem_alias_remap() {
+        use victory_gpu::physical_identity_for_range as identity;
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE,
+            MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (a, b) = (reserve(), reserve());
+        assert!(!a.is_null() && !b.is_null());
+        let pages = allocate(2);
+        let second = a.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        assert!(map_alias(b as u64, second as u64, PAGE as u64));
+        let left = identity(second as u64 + 13, 17).expect("first mapping identity");
+        let alias = identity(b as u64 + 13, 17).expect("alias identity");
+        assert_eq!(left, alias);
+        assert_eq!(left.offset, PAGE as u64 + 13);
+        assert!(identity(a as u64, (2 * PAGE) as u64).is_some());
+        // SAFETY: two live read/write aliases to the same section bytes.
+        unsafe {
+            second.cast::<u8>().add(13).write(0x61);
+            assert_eq!(b.cast::<u8>().add(13).read(), 0x61);
+        }
+        // Page-number ownership is distinct from backing lifetime: a view
+        // still holds the Arc<Section> after the page numbers are freed.
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(identity(b as u64 + 13, 17).unwrap().allocation_id, left.allocation_id);
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert!(identity(second as u64, PAGE as u64).is_none());
+        assert_eq!(identity(b as u64 + 13, 17).unwrap().allocation_id, left.allocation_id);
+        assert_eq!(XMemMapPhysicalPages(b, 1, std::ptr::null()), b);
+        assert!(identity(b as u64, PAGE as u64).is_none());
+        let replacement = allocate(1);
+        assert_eq!(XMemMapPhysicalPages(b, 1, replacement.as_ptr()), b);
+        let new = identity(b as u64, PAGE as u64).expect("replacement identity");
+        assert_ne!(left.allocation_id, new.allocation_id);
+        assert!(new.mapping_revision > left.mapping_revision);
+        assert_eq!(new.offset, 0);
+        assert!(identity(b as u64, (2 * PAGE) as u64).is_none());
+        assert_eq!(XMemMapPhysicalPages(b, 1, std::ptr::null()), b);
+        assert_eq!(XMemFreePhysicalPages(1, replacement.as_ptr()), 1);
+        // Reservations are left as placeholders, as in the existing XMem
+        // alias tests; this test is run in an isolated process.
+    }
+
     #[test]
     fn physical_pages_map_alias_and_unmap() {
         let mut pages = [0usize; 3];

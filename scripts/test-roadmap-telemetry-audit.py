@@ -44,4 +44,22 @@ class RoadmapAudit(unittest.TestCase):
             self.assertEqual(r['coverage']['batched_virtual_memory_operations']['runtime_status'],'zero_calls_in_report')
             self.assertEqual(r['stream']['status'],'missing')
 
+    def test_physical_identity_census_is_optional_and_gauges(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)
+            log=path/'stderr-000000.log'
+            log.write_text('INFO memory.accounting.physical_identity_unavailable schema=1 sample=1 elapsed_ms=1000 frame=1\n',encoding='utf-8')
+            b=a.Bundle(path)
+            try:r=a.audit(b)
+            finally:b.close()
+            self.assertEqual(r['coverage']['physical_page_mapping']['identity_census'],'missing')
+            with log.open('a',encoding='utf-8') as f:
+                f.write('INFO memory.accounting.physical_identity schema=1 sample=2 elapsed_ms=2000 frame=2 sampled_buffers=3 known_buffers=2 unknown_buffers=1 known_logical_bytes=131072 known_virtual_union_bytes=131072 known_backing_union_bytes=65536 physical_alias_excess_bytes=65536\n')
+            b=a.Bundle(path)
+            try:r=a.audit(b)
+            finally:b.close()
+            self.assertEqual(r['coverage']['physical_page_mapping']['identity_census'],'available')
+            self.assertEqual(r['memory_accounting']['physical_identity']['reports'],1)
+            self.assertEqual(r['memory_accounting']['physical_identity']['last']['physical_alias_excess_bytes'],65536)
+
 if __name__=='__main__':unittest.main()

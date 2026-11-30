@@ -5384,6 +5384,26 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     n
 }
 
+/// Copy only a bounded prefix of the registered buffer registry. The map
+/// lock is released before resolving physical backing; no lock inversion.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn physical_identity_inputs(max: usize) -> (Vec<crate::inplace::physical_identity::ResourceSample>, usize, u64) {
+    use crate::inplace::physical_identity::ResourceSample;
+    let map = buffers_read();
+    let revision = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let sampled = map.iter().take(max).map(|(&(start, _), entry)| ResourceSample {
+        registration: entry.registration.identity(), start,
+        length: entry.end.saturating_sub(start), bound: entry.shadow.is_some(),
+    }).collect();
+    (sampled, map.len(), revision)
+}
+
+/// A change invalidates a diagnostic join (including unrelated changes).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn physical_identity_registry_unchanged(revision: u64) -> bool {
+    BUFFERS_CHANGED.load(Ordering::SeqCst) == revision
+}
+
 /// For the in-place census (`crate::inplace`): the title buffers (start,
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).

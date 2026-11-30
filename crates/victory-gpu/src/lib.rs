@@ -136,6 +136,8 @@ pub fn frames_begun() -> u64 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use inplace::physical_identity::{physical_identity_for_range, PhysicalIdentitySnapshot};
 #[cfg(windows)]
 pub use inplace::selective::{SelectiveZeroCopyBuffer, ZeroCopyRefusal};
 #[cfg(windows)]

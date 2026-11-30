@@ -49,6 +49,8 @@ use windows::core::{Interface, s};
 use windows_sys::Win32::System::Memory as mem;
 
 pub(crate) mod selective;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod physical_identity;
 
 /// The unit heaps and placed buffers are cut on, and the console's page.
 const K64: usize = 64 << 10;
@@ -296,6 +298,8 @@ struct Views {
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
+    #[cfg(feature = "diagnostics")]
+    identity: physical_identity::IdentityIndex,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -306,6 +310,8 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages_twice: 0,
     sections: Vec::new(),
     whole: Vec::new(),
+    #[cfg(feature = "diagnostics")]
+    identity: physical_identity::IdentityIndex::new(),
 });
 
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -325,6 +331,8 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
     v.sections.push((section, bytes, committed));
+    #[cfg(feature = "diagnostics")]
+    if physical_identity::enabled() { v.identity.section_open(section, bytes); }
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -332,6 +340,8 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        #[cfg(feature = "diagnostics")]
+        if physical_identity::enabled() { v.identity.section_close(section); }
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -349,6 +359,8 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
+        #[cfg(feature = "diagnostics")]
+        if physical_identity::enabled() { v.identity.mapped(at, len, section, offset); }
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
@@ -377,6 +389,8 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
         };
+        #[cfg(feature = "diagnostics")]
+        if physical_identity::enabled() { v.identity.unmapped(base); }
         for k in 0..bytes.div_ceil(K64) {
             let key = (section, offset + (k * K64) as u64);
             if let Some(pages) = v.pages.get_mut(&key) {
