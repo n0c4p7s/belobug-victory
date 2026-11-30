@@ -140,14 +140,15 @@ pub(crate) fn report(input: Inputs, traffic: Traffic) {
         "memory.accounting.shadows");
 
     let (idle_lists, idle_scratch) = crate::list::idle_accounting();
-    let (thin_backs, thin_words, thin_bytes, thin_ready) = crate::list::thin::pool_accounting();
+    let (thin_backs, thin_cold_backs, thin_words, thin_bytes, thin_ready) = crate::list::thin::pool_accounting();
     let (started, finished) = crate::host::submissions();
     tracing::info!(schema, sample, elapsed_ms, frame,
         host_lists_alive = input.alive[0], host_lists_created_total = input.lists[0],
         preludes_created_total = input.lists[1], host_lists_never_reset = input.lists[3],
         list_creation_private_delta_total = input.lists[2] as i64,
         idle_lists, idle_list_scratch_bytes = idle_scratch,
-        thin_back_lists = thin_backs, thin_word_buffers = thin_words,
+        thin_back_lists = thin_backs, thin_cold_back_lists = thin_cold_backs,
+        thin_hot_back_lists = thin_backs - thin_cold_backs, thin_word_buffers = thin_words,
         thin_word_capacity_bytes = thin_bytes, thin_ready_recordings = thin_ready,
         scratch_live_bytes = input.alive[2], scratch_spare_bytes = input.alive[4],
         other_list_upload_bytes = input.alive[7], queued_submissions = crate::queue::queued(),

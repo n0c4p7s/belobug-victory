@@ -164,19 +164,114 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
-/// Lists of ours nobody uses, closed.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The pool exclusively owns these private List boxes (represented by their
+/// stable addresses). A Recording owns its back until its last Arc is dropped.
+/// Cold entries retain the logical box but no native HostList. Never free a
+/// logical address here: other address-keyed bookkeeping is not audited.
+struct BackPool {
+    hot: Vec<usize>,
+    cold: Vec<usize>,
+    low: usize,
+}
 
-/// Idle backing lists, pooled recording words, and queued recordings.
+impl BackPool {
+    const fn new() -> Self {
+        Self { hot: Vec::new(), cold: Vec::new(), low: 0 }
+    }
+
+    fn take(&mut self, adaptive: bool) -> Option<(usize, bool)> {
+        let taken = self.hot.pop().map(|back| (back, false))
+            .or_else(|| self.cold.pop().map(|back| (back, true)));
+        if adaptive { self.low = self.low.min(self.hot.len()); }
+        taken
+    }
+
+    fn budget(&self, pressure: bool) -> usize {
+        if pressure { self.low.min(self.hot.len()).saturating_sub(BACK_RESERVE).min(BACK_TRIM_MAX) }
+        else { 0 }
+    }
+}
+
+static BACKS: Mutex<BackPool> = Mutex::new(BackPool::new());
+// Experimental, conservative reserve. No change to ordinary pool admission.
+const BACK_RESERVE: usize = 192;
+const BACK_TRIM_MAX: usize = 8;
+
+fn adaptive_backs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_THIN_BACK_ADAPTIVE").is_some_and(|v| v == "1")
+        && super::reuse_replacement_allocator())
+}
+
+/// Move only clean, closed replacements to cold storage. The marker was
+/// set by successful detach/detach_parts and consumed by the next Reset.
+/// Abandoned, non-detached recordings are deliberately not eligible.
+/// The caller owns the pool lock; dropping native objects is done outside it.
+fn cool_oldest(pool: &mut BackPool, count: usize) -> Vec<crate::host::HostList> {
+    let mut removed = Vec::new();
+    let mut i = 0;
+    while removed.len() < count && i < pool.hot.len() {
+        let back = pool.hot[i];
+        // SAFETY: private boxed list, returned by the last Recording owner;
+        // under BACKS it cannot be acquired by another recording.
+        let list = unsafe { &mut *(back as *mut List) };
+        if !list.fresh_replacement || !list.earlier.is_empty() || !list.gate.is_empty()
+            || !list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()).is_empty()
+        {
+            i += 1;
+            continue;
+        }
+        let Some(native) = list.host.take() else { i += 1; continue };
+        list.fresh_replacement = false;
+        pool.hot.remove(i);
+        pool.cold.push(back);
+        removed.push(native);
+    }
+    removed
+}
+
+/// Called from the existing submission sweep. Sampling failure does not
+/// authorize cooling. The GPU work of a detached recording remains owned
+/// by Detached, not by the replacement on its private List box.
+pub(crate) fn trim_back_pool() {
+    if !adaptive_backs() { return; }
+    let pressure = crate::residency::command_pool_pressure().unwrap_or(false);
+    let removed = {
+        let mut pool = held(&BACKS);
+        let count = pool.budget(pressure);
+        let removed = cool_oldest(&mut pool, count);
+        pool.low = pool.hot.len();
+        removed
+    };
+    #[cfg(feature = "diagnostics")]
+    if pressure {
+        crate::roadmap_profile::add(crate::roadmap_profile::Metric::NativeThinBackPressureSweep, 1);
+    }
+    if !removed.is_empty() {
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::roadmap_profile::add(crate::roadmap_profile::Metric::NativeThinBackCool, removed.len() as u64);
+            let _profile = crate::roadmap_profile::scope(crate::roadmap_profile::Metric::NativeThinBackCoolWork, Some("command pool: dropping thin replacement backing"));
+            drop(removed);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        drop(removed);
+    }
+}
+
+/// Idle logical back lists, cold subset, pooled words and queued recordings.
 /// Counts and retained Vec capacity, not driver command allocator bytes.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn pool_accounting() -> (u64, u64, u64, u64) {
-    let backs = held(&BACKS).len() as u64;
+pub(crate) fn pool_accounting() -> (u64, u64, u64, u64, u64) {
+    let (backs, cold) = {
+        let pool = held(&BACKS);
+        ((pool.hot.len() + pool.cold.len()) as u64, pool.cold.len() as u64)
+    };
     let (words, bytes) = {
         let words = held(&WORDS);
         (words.len() as u64, words.iter().map(|v| (v.capacity() * std::mem::size_of::<u64>()) as u64).sum())
     };
-    (backs, words, bytes, held(&READY).len() as u64)
+    (backs, cold, words, bytes, held(&READY).len() as u64)
 }
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
@@ -304,7 +399,7 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            held(&BACKS).hot.push(inner.back);
         }
     }
 }
@@ -319,13 +414,39 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// A list of ours, closed. Hot entries retain the ordinary fast path.
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
-        // SAFETY: a list of ours nobody uses.
-        unsafe { (*(back as *mut List)).kind = kind };
-        return back as This;
+    let taken = held(&BACKS).take(adaptive_backs());
+    if let Some((back, cold)) = taken {
+        if !cold {
+            // SAFETY: exclusively acquired from BACKS.
+            unsafe { (*(back as *mut List)).kind = kind };
+            #[cfg(feature = "diagnostics")]
+            crate::roadmap_profile::add(crate::roadmap_profile::Metric::NativeThinBackHit, 1);
+            return back as This;
+        }
+        // Native allocation, reset/close and any driver work stay outside BACKS.
+        if let Some(fresh) = super::fresh_list() {
+            fresh.close();
+            // SAFETY: this cold box is exclusively ours until the Recording
+            // returns it; it has no native list or recording left to execute.
+            let list = unsafe { &mut *(back as *mut List) };
+            debug_assert!(list.host.is_none());
+            list.host = Some(fresh);
+            list.kind = kind;
+            list.fresh_replacement = super::reuse_replacement_allocator();
+            #[cfg(feature = "diagnostics")]
+            crate::roadmap_profile::add(crate::roadmap_profile::Metric::NativeThinBackRehydrate, 1);
+            return back as This;
+        }
+        // Leave the shell cold, and use the original allocation path (and
+        // its existing error handling) instead of publishing a hostless shell.
+        held(&BACKS).cold.push(back);
+        #[cfg(feature = "diagnostics")]
+        crate::roadmap_profile::add(crate::roadmap_profile::Metric::NativeThinBackRehydrateFail, 1);
     }
+    #[cfg(feature = "diagnostics")]
+    crate::roadmap_profile::add(crate::roadmap_profile::Metric::NativeThinBackMiss, 1);
     let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
     super::close(list);
     list
@@ -921,6 +1042,97 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_thin_back_retention_policy() {
+        let mut pool = BackPool::new();
+        pool.hot.extend(1..=300);
+        assert_eq!(pool.budget(true), 0);
+        pool.low = pool.hot.len();
+        assert_eq!(pool.budget(false), 0);
+        assert_eq!(pool.budget(true), BACK_TRIM_MAX);
+        for _ in 0..110 { assert!(pool.take(true).is_some()); }
+        assert_eq!(pool.low, 190);
+        pool.hot.extend(301..=410);
+        assert_eq!(pool.budget(true), 0);
+        pool.hot.clear();
+        pool.cold.extend([901, 902]);
+        assert_eq!(pool.take(true), Some((902, true)));
+        assert_eq!(pool.take(true), Some((901, true)));
+        assert_eq!(pool.take(true), None);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "isolated replacement reuse + thin back adaptive, relay=2, bury lag=0, D3D12"]
+    fn native_thin_back_cooling_gpu_fence() {
+        use std::time::Duration;
+        use windows::core::Interface;
+        assert!(adaptive_backs() && crate::host::late() && crate::host::relay_exact());
+        assert_eq!(std::env::var("VICTORY_BURY_LAG").as_deref(), Ok("0"));
+        let host = crate::host::host().expect("D3D12 host required");
+        let (src, input) = host.upload_buffer(64).unwrap();
+        let (dst, output) = host.shared_buffer(64).unwrap();
+        let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+        // Construct a real private back, then give ownership to Recording.
+        let back = back_list(0);
+        assert_eq!(super::reset(back, allocator, std::ptr::null()), S_OK);
+        unsafe { input.write_bytes(0x47, 64) };
+        let original = super::host_list(back).unwrap();
+        let original_id = original.list.as_raw() as usize;
+        unsafe { original.list.CopyBufferRegion(&dst, 0, &src, 0, 64) };
+        super::close(back);
+        let mut recording = Recording::new(0);
+        {
+            let inner = recording.inner.get_mut().unwrap();
+            inner.back = back as usize;
+            inner.closed = true;
+        }
+        recording.done.store(true, Release);
+        let recording = Arc::new(recording);
+        let lane = recording.clone();
+        let (detached, order) = super::detach(&[lane.back()]);
+        assert_eq!(order, [0]);
+        assert_eq!(detached[0].host().list.as_raw() as usize, original_id);
+        drop(recording);
+        assert!(!held(&BACKS).hot.contains(&(back as usize)));
+        drop(lane);
+        assert!(held(&BACKS).hot.contains(&(back as usize)));
+        let gate = host.test_upload_gate();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let signal = gate.clone();
+        let rescue = std::thread::spawn(move || {
+            let timed_out = wait.recv_timeout(Duration::from_secs(10)).is_err();
+            unsafe { signal.Signal(1).unwrap() };
+            timed_out
+        });
+        host.execute_late(detached, order);
+        // Cool the single eligible replacement even while the *original*
+        // detached native recording is waiting on the real GPU gate.
+        let removed = cool_oldest(&mut held(&BACKS), 1);
+        let cooled = removed.len() == 1 && held(&BACKS).cold.contains(&(back as usize));
+        let distinct = removed.iter().all(|n| n.list.as_raw() as usize != original_id);
+        drop(removed);
+        let pending = unsafe { gate.GetCompletedValue() } == 0;
+        let _ = release.send(());
+        let timed_out = rescue.join().unwrap();
+        crate::host::settle_for_fence();
+        assert!(cooled && distinct && pending && !timed_out);
+        assert!(unsafe { std::slice::from_raw_parts(output, 64) }.iter().all(|&b| b == 0x47));
+        // Rehydrate the same logical address and prove it can record again.
+        let again = back_list(0);
+        assert_eq!(again, back);
+        assert_eq!(super::reset(again, allocator, std::ptr::null()), S_OK);
+        unsafe { input.write_bytes(0xa6, 64) };
+        let native = super::host_list(again).unwrap();
+        unsafe { native.list.CopyBufferRegion(&dst, 0, &src, 0, 64) };
+        super::close(again);
+        host.execute(&[native]);
+        assert!(unsafe { std::slice::from_raw_parts(output, 64) }.iter().all(|&b| b == 0xa6));
+        // A non-detached (possibly abandoned) recording is not eligible.
+        held(&BACKS).hot.push(again as usize);
+        assert!(cool_oldest(&mut held(&BACKS), 1).is_empty());
+    }
 
     #[test]
     #[ignore = "requires isolated relay-2 thin translation and both selective zero-copy switches"]

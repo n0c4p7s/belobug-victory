@@ -27,6 +27,8 @@ metrics!(
     RootBindRequest, RootBindWrite, NullTemplateAttempt, NullTemplateHit,
     NativeAllocatorReplacementReuse,
     NativeIdlePoolHit, NativeIdlePoolMiss, NativeIdlePoolPressureSweep, NativeIdlePoolTrim, NativeIdlePoolTrimWork,
+    NativeThinBackHit, NativeThinBackMiss, NativeThinBackPressureSweep, NativeThinBackCool, NativeThinBackCoolWork,
+    NativeThinBackRehydrate, NativeThinBackRehydrateFail,
 );
 
 const BANKS: usize = 32;

@@ -557,6 +557,7 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     crate::list::trim_idle_pool();
+    crate::list::thin::trim_back_pool();
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
